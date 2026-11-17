@@ -123,6 +123,14 @@ Deno.test("pageCacheVersion: falls back to the deploy id alone", () => {
   );
 });
 
+Deno.test("pageCacheVersion: fast deploy adds the KV decofile revision", () => {
+  const env = { BUILD_HASH: "f69f275" };
+  assertEquals(pageCacheVersion(env, "564a0f", "1y2qi0x"), "f69f275:564a0f:1y2qi0x");
+  assertEquals(pageCacheVersion(env, undefined, "1y2qi0x"), "f69f275:1y2qi0x");
+  // Content alone never turns the cache on.
+  assertEquals(pageCacheVersion({}, "564a0f", "1y2qi0x"), "");
+});
+
 Deno.test("pageCacheVersion: no deploy id keeps the page cache off", () => {
   assertEquals(pageCacheVersion({}, undefined), "");
   // A snapshot alone doesn't enable it (servePage bypasses "no-version").
