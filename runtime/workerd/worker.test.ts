@@ -1,5 +1,7 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import type { DecofileProvider } from "../../engine/decofile/provider.ts";
 import {
+  createWorker,
   pageCacheVersion,
   sharedBoot,
   SNAPSHOT_FILE,
@@ -138,4 +140,54 @@ Deno.test("pageCacheVersion: no deploy id keeps the page cache off", () => {
   assertEquals(pageCacheVersion({}, undefined), "");
   // A snapshot alone doesn't enable it (servePage bypasses "no-version").
   assertEquals(pageCacheVersion({}, "564a0f"), "");
+});
+
+Deno.test("createWorker: one KV decofile provider per boot attempt (a retry never reuses a cancelled one)", async () => {
+  const WRAP = Symbol.for("deco.wrapDecofileProvider");
+  const g = globalThis as unknown as Record<symbol, unknown> & {
+    fetch: typeof fetch;
+  };
+  const originalFetch = g.fetch;
+  const embedded: DecofileProvider = {
+    state: () => Promise.resolve({}),
+    revision: () => Promise.resolve("embedded"),
+    onChange: () => ({ [Symbol.dispose]: () => {} }),
+  };
+  const providers: Array<[unknown, unknown]> = [];
+  let attempts = 0;
+  const worker = createWorker({
+    files: {},
+    pageCache: false,
+    boot: () => {
+      // deco may ask getProvider more than once in one boot.
+      const wrap = g[WRAP] as (p: DecofileProvider) => DecofileProvider;
+      providers.push([wrap(embedded), wrap(embedded)]);
+      return attempts++ === 0
+        ? Promise.reject(CROSS_REQUEST)
+        : Promise.resolve(() => Promise.resolve(new Response("ok")));
+    },
+  });
+  const env = {
+    DECO_FAST_DEPLOY: "1",
+    DECO_KV: { get: () => Promise.resolve(null) },
+    BUILD_HASH: "abc",
+  };
+  try {
+    await assertRejects(() =>
+      worker.fetch(new Request("https://site.test/"), env, ctx())
+    );
+    const res = await worker.fetch(
+      new Request("https://site.test/"),
+      env,
+      ctx(),
+    );
+    assertEquals(await res.text(), "ok");
+    assertEquals(providers.length, 2);
+    assert(providers[0][0] === providers[0][1], "one per attempt");
+    assert(providers[1][0] === providers[1][1], "one per attempt");
+    assert(providers[0][0] !== providers[1][0], "a retry gets a fresh one");
+  } finally {
+    delete g[WRAP];
+    g.fetch = originalFetch;
+  }
 });
