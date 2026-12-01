@@ -4,7 +4,13 @@ import {
   keepCacheWritesAlive,
   runWithExecutionContext,
 } from "./context.ts";
+import type { DecofileProvider } from "../../engine/decofile/provider.ts";
 import { installDenoShim } from "./deno.ts";
+import {
+  type KVDecofileProvider,
+  kvDecofileProvider,
+  type KVLike,
+} from "./kvDecofile.ts";
 import { installDenoFetch, sendAsIs } from "./encoding.ts";
 import { listFromEnv, servePage } from "./pageCache.ts";
 
@@ -83,11 +89,18 @@ export function snapshotBuildId(
 export function pageCacheVersion(
   env: Record<string, unknown>,
   buildId?: string,
+  /** With fast deploy, the KV decofile's revision: content changes without a
+   *  build, so a publish must not serve the previous content's pages. */
+  contentRevision?: string,
 ): string {
   const deployId = firstNonEmpty(env.BUILD_HASH, env.DENO_DEPLOYMENT_ID);
   if (!deployId) return "";
-  return buildId ? `${deployId}:${buildId}` : deployId;
+  return [deployId, buildId, contentRevision].filter(Boolean).join(":");
 }
+
+/** `WRAP_PROVIDER` in engine/decofile/provider.ts. Copied, not imported: that
+ *  module does I/O when evaluated, and this one runs before the Deno shim. */
+const WRAP_PROVIDER = Symbol.for("deco.wrapDecofileProvider");
 
 /** Where `scripts/workerd.ts` embeds the precomputed editor schemas. */
 export const SCHEMAS_FILE = "/app/.deco/schemas.gen.json";
@@ -148,6 +161,7 @@ export function createWorker(
 ): Worker {
   const app = sharedBoot<FreshHandler>();
   const buildId = snapshotBuildId(files);
+  let kvDecofile: KVDecofileProvider | undefined;
   return {
     async fetch(
       req: Request,
@@ -156,6 +170,22 @@ export function createWorker(
     ): Promise<Response> {
       const start = () =>
         runWithExecutionContext(ctx, () => {
+          const fastDeploy = fastDeployFromEnv(env);
+          if (fastDeploy) {
+            // deco reads it through getProvider (engine/decofile/provider.ts),
+            // with the embedded decofile as the fallback. One per BOOT ATTEMPT
+            // (even if deco asks more than once): a boot retried in another
+            // request (`sharedBoot`) must not wait on a KV load the cancelled
+            // request started, which could never settle.
+            let attempt: KVDecofileProvider | undefined;
+            (globalThis as Record<symbol, unknown>)[WRAP_PROVIDER] = (
+              fallback: DecofileProvider,
+            ) =>
+              attempt ??= kvDecofile = kvDecofileProvider({
+                ...fastDeploy,
+                fallback,
+              });
+          }
           installDenoShim({
             env: {
               ...env,
@@ -195,7 +225,7 @@ export function createWorker(
       }
       return sendAsIs(
         await servePage(req, ctx, render, {
-          version: pageCacheVersion(env, buildId),
+          version: pageCacheVersion(env, buildId, kvDecofile?.kvRevision()),
           keyCookies: pageCache?.keyCookies ??
             listFromEnv(env.DECO_PAGE_CACHE_KEY_COOKIES),
           bypassCookies: pageCache?.bypassCookies ??
@@ -256,6 +286,30 @@ export function freshForWorkerd<
     } as any,
   };
 }
+
+/**
+ * Fast deploy (runtime/workerd/kvDecofile.ts) is on when the Worker has
+ * `DECO_FAST_DEPLOY=1` (or `true`), a `DECO_KV` binding and a deployment id
+ * (`DECO_DEPLOYMENT_ID`, else the builder's `BUILD_HASH`). The explicit flag
+ * means binding a namespace alone never moves a site onto KV.
+ */
+export const fastDeployFromEnv = (
+  env: Record<string, unknown>,
+): { kv: KVLike; deploymentId: string } | null => {
+  if (env.DECO_FAST_DEPLOY !== "1" && env.DECO_FAST_DEPLOY !== "true") {
+    return null;
+  }
+  const kv = env.DECO_KV as KVLike | undefined;
+  const deploymentId = firstNonEmpty(env.DECO_DEPLOYMENT_ID, env.BUILD_HASH);
+  if (typeof kv?.get !== "function" || !deploymentId) {
+    console.warn(
+      "[deco/kv] DECO_FAST_DEPLOY is set without a DECO_KV binding or a " +
+        "deployment id (BUILD_HASH): serving the embedded decofile",
+    );
+    return null;
+  }
+  return { kv, deploymentId };
+};
 
 /** Lazy files for the shim: sizes up front, content from `ASSETS`. */
 const fromAssets = (
