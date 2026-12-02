@@ -75,6 +75,11 @@ export function parseDraftPointer(
   const authority = authorityAndPath.slice(0, slash).toLowerCase();
   const path = authorityAndPath.slice(slash);
   if (!PATH_RE.test(path)) return null;
+  // The fetch goes to `new URL(path, origin)`, which collapses dot segments
+  // (`..`, `%2e%2e`). Refuse any path the URL parser would rewrite, so every
+  // check on `path` sees exactly what gets fetched.
+  const normalized = new URL(path, "http://h");
+  if (normalized.pathname + normalized.search !== path) return null;
 
   const [host, port, extra] = authority.split(":");
   if (extra !== undefined) return null;

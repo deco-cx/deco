@@ -81,6 +81,27 @@ Deno.test("parseDraftPointer", async (t) => {
     assertEquals(parseDraftPointer("a.example/x y@v1"), null);
   });
 
+  await t.step("rejects paths the URL parser would rewrite", () => {
+    for (
+      const p of [
+        "/api/o/decofile/../ok?token=x",
+        "/api/o/decofile/./v/main?token=x",
+        "/api/o/decofile/%2e%2e/ok?token=x",
+        "/api/o/decofile/%2E%2E/ok?token=x",
+        "/api/o/decofile/.%2e/ok?token=x",
+      ]
+    ) {
+      assertEquals(parseDraftPointer(`studio.decocms.com${p}@v1`), null, p);
+    }
+    // Encoded slashes in branch names are not rewritten, so they still parse.
+    assertEquals(
+      parseDraftPointer(
+        "studio.decocms.com/api/o/decofile/v/feature%2Fx?token=t@v1",
+      )?.path,
+      "/api/o/decofile/v/feature%2Fx?token=t",
+    );
+  });
+
   await t.step("validates the version charset — it becomes a cache key", () => {
     assertEquals(parseDraftPointer("a.example/x@"), null);
     assertEquals(parseDraftPointer(`a.example/x@${"x".repeat(65)}`), null);
