@@ -75,6 +75,11 @@ export function parseDraftPointer(
   const authority = authorityAndPath.slice(0, slash).toLowerCase();
   const path = authorityAndPath.slice(slash);
   if (!PATH_RE.test(path)) return null;
+  // The fetch goes to `new URL(path, origin)`, which collapses dot segments
+  // (`..`, `%2e%2e`). Refuse any path the URL parser would rewrite, so every
+  // check on `path` sees exactly what gets fetched.
+  const normalized = new URL(path, "http://h");
+  if (normalized.pathname + normalized.search !== path) return null;
 
   const [host, port, extra] = authority.split(":");
   if (extra !== undefined) return null;
@@ -592,4 +597,63 @@ export async function resolveDraftForRequest(
   if (!pointer) return null;
   if (!isDraftHostAllowed(draftHostFromRequest(request), env)) return null;
   return resolveDraftDecofile({ pointer, env, fetchImpl: options.fetchImpl });
+}
+
+/** Studio's hosted decofile API. Its 2xx proves a Studio-signed draft token. */
+const STUDIO_API_HOSTS = ["studio.decocms.com", "studio-stg.decocms.com"];
+/** `/api/<org>/decofile/<virtualMcpId>/<branch>?…token=…` */
+const STUDIO_DECOFILE_PATH_RE =
+  /^\/api\/[^/?]+\/decofile\/[^/?]+\/[^/?]+\?(?:[^#]*&)?token=[^&]+/;
+
+const isLocalApiHost = (host: string): boolean =>
+  host === "localhost" || host === "127.0.0.1" ||
+  host.endsWith(".localhost") || host === "local.studio.decocms.com";
+
+/**
+ * Whether a draft pointer can only resolve with a Studio-signed token: it must
+ * address Studio's decofile API with a token, on Studio's own host. A 2xx from
+ * anywhere else proves nothing — loopback reaches the site's own public
+ * `/.decofile`, and other `*.decocms.com` hosts (sandbox previews) serve
+ * tenant code. Local API hosts only count on a local dev runtime.
+ */
+export function isStudioDraftGrant(
+  pointer: string | null,
+  allowLocalApi: boolean,
+): boolean {
+  const parsed = parseDraftPointer(pointer);
+  if (!parsed || !STUDIO_DECOFILE_PATH_RE.test(parsed.path)) return false;
+  if (STUDIO_API_HOSTS.includes(parsed.host)) return true;
+  return allowLocalApi && isLocalApiHost(parsed.host.split(":")[0]);
+}
+
+export interface InlineDecofileOptions extends ResolveDraftForRequestOptions {
+  /** Accept a local Studio API (dev runtimes only). Defaults to false. */
+  allowLocalApi?: boolean;
+}
+
+/**
+ * Splits a preview editor's `{ __props, __decofile }` body (`/live/previews`).
+ * The inline decofile replaces EVERY block for that render, app configs
+ * included, so it is honoured only when the request also carries a Studio draft
+ * grant (`isStudioDraftGrant`) that resolves (`resolveDraftForRequest`).
+ * Otherwise it is dropped and
+ * `__props` render against the published release like any other preview props.
+ */
+export async function inlineDecofileFromProps(
+  // deno-lint-ignore no-explicit-any
+  props: any,
+  request: Request,
+  options: InlineDecofileOptions = {},
+  // deno-lint-ignore no-explicit-any
+): Promise<{ props: any; decofile: Record<string, unknown> | null }> {
+  if (!props?.__decofile) return { props, decofile: null };
+  const { __decofile: decofile, __props } = props;
+  const pointer = draftPointerFromRequest(request);
+  const granted = isStudioDraftGrant(pointer, options.allowLocalApi ?? false) &&
+    await resolveDraftForRequest(request, options).catch(() => null);
+  if (!granted) return { props: __props, decofile: null };
+  return {
+    props: __props,
+    decofile: typeof decofile === "string" ? JSON.parse(decofile) : decofile,
+  };
 }
