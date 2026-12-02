@@ -1,6 +1,7 @@
 import PreviewNotAvailable from "../../components/PreviewNotAvailable.tsx";
 import { type DotNestedKeys, pickPaths } from "../../utils/object.ts";
 import type { ResolveOptions } from "../core/mod.ts";
+import { notFound } from "../errors.ts";
 import {
   type BaseContext,
   type FieldResolver,
@@ -21,6 +22,37 @@ export interface BlockInvocation<TProps = any> {
   props: TProps;
   source?: "internal" | "external";
 }
+
+/**
+ * Block types an external caller (`/live/invoke`, `/deco/invoke`) may invoke.
+ * Anything else (apps, sections, pages, handlers, flags, the release itself
+ * via `state`/`resolvables`/`resolvers`) would serialize site config to an
+ * anonymous caller.
+ */
+const EXTERNALLY_INVOKABLE_TYPES = new Set(["loaders", "actions", "functions"]);
+
+/**
+ * Follows saved-block references (`resolvables[x].__resolveType`) until it
+ * reaches a resolver, so a saved block is typed by the module it instantiates.
+ */
+const resolverFor = (
+  resolveType: string,
+  { resolvers, resolvables }: Pick<BaseContext, "resolvers" | "resolvables">,
+): Resolver | undefined => {
+  let current = resolveType;
+  for (let i = 0; i < MAX_SELECT_BLOCK_DEPTH; i++) {
+    const resolver = resolvers[current];
+    if (resolver !== undefined) {
+      return resolver;
+    }
+    const resolvable = resolvables[current];
+    if (!resolvable || !isResolvable(resolvable)) {
+      return undefined;
+    }
+    current = resolvable.__resolveType;
+  }
+  return undefined;
+};
 
 function createDeferred<T, R extends { data: T; deferred?: boolean }>(
   props: R,
@@ -86,19 +118,10 @@ export default {
         if (!isResolvable(value)) {
           continue;
         }
-        let resolver: Resolver | undefined = undefined;
-        let currentResolveType = value.__resolveType;
-        for (let i = 0; i < MAX_SELECT_BLOCK_DEPTH; i++) {
-          resolver = resolvers[currentResolveType];
-          if (resolver !== undefined) {
-            break;
-          }
-          const resolvable = resolvables[currentResolveType];
-          if (!resolvable || !isResolvable(resolvable)) {
-            break;
-          }
-          currentResolveType = resolvable.__resolveType;
-        }
+        const resolver = resolverFor(value.__resolveType, {
+          resolvers,
+          resolvables,
+        });
         if (resolver !== undefined && resolver.type === type) {
           blocks[key] = value;
         }
@@ -174,9 +197,17 @@ export default {
     return preview;
   },
   invoke: async function invoke(
-    { props, block }: BlockInvocation,
+    { props, block, source }: BlockInvocation,
     { resolvables, resolvers, resolve, ...ctx },
   ) {
+    if (
+      source === "external" &&
+      !EXTERNALLY_INVOKABLE_TYPES.has(
+        resolverFor(block, { resolvers, resolvables })?.type ?? "",
+      )
+    ) {
+      notFound({ message: "block not found", code: "BLOCK_NOT_FOUND" });
+    }
     const invokeBlock = `${INVOKE_PREFIX_KEY}${block}`;
     const _invokeResolver = resolvers[invokeBlock];
     const [resolver, __resolveType] = _invokeResolver

@@ -10,6 +10,8 @@ import { ReleaseResolver } from "../../engine/core/mod.ts";
 import { fromEndpoint, fromJSON } from "../../engine/decofile/fetcher.ts";
 import defaults from "../manifest/fresh.ts";
 import { RequestContext } from "../../deco.ts";
+import { HttpError } from "../errors.ts";
+import { payloadForFunc } from "../../utils/invoke.server.ts";
 
 Deno.test(".with({ release }) does not inherit stale resolve hints", async () => {
   // Hints are cached by resolveType (block id) and derived from the release's
@@ -86,6 +88,35 @@ Deno.test(".with({ release }) does not inherit once-per-release results", async 
   assertEquals(Object.keys(await base.resolve(selectPages, {})), [
     "pages-home",
   ]);
+});
+
+Deno.test("external invoke only runs loaders and actions", async () => {
+  const loader = Object.assign(() => ({ ok: true }), { type: "loaders" });
+  const app = Object.assign(() => ({ apiKey: "secret" }), { type: "apps" });
+  const resolvers = {
+    ...defaults,
+    "site/loaders/x.ts": loader,
+    "site/apps/site.ts": app,
+  } as unknown as ResolverMap;
+  const release = fromJSON({
+    site: { __resolveType: "site/apps/site.ts" },
+    "Saved Loader": { __resolveType: "site/loaders/x.ts" },
+  });
+  const resolver = new ReleaseResolver<BaseContext>({ release, resolvers });
+  const invoke = (key: string, source?: "external") =>
+    resolver.resolve<unknown>(
+      payloadForFunc({ key, props: {} } as never, source),
+      {},
+    );
+
+  assertEquals(await invoke("site/loaders/x.ts", "external"), { ok: true });
+  assertEquals(await invoke("Saved Loader", "external"), { ok: true });
+  for (const key of ["site", "state", "resolvables", "missing"]) {
+    const err = await assertRejects(() => invoke(key, "external"), HttpError);
+    assertEquals(err.status, 404, key);
+  }
+  // server-side ctx.invoke keeps full access
+  assertEquals(await invoke("site"), { apiKey: "secret" });
 });
 
 Deno.test("dispose() unsubscribes the resolver from its release", () => {
