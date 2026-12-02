@@ -262,9 +262,9 @@ export class Deco<TAppManifest extends AppManifest = AppManifest> {
     // resurrected by the base. Inert (no network, no allocation) on any
     // request without a pointer or on a non-preview host.
     let activeResolver = resolver;
-    const draftDecofile = await resolveDraftForRequest(request).catch(() =>
-      null
-    );
+    const draftDecofile = await resolveDraftForRequest(request, {
+      allowLocalApi: this.ctx.platform === "localhost",
+    }).catch(() => null);
     if (draftDecofile) {
       const draftProvider = fromJSON(draftDecofile);
       state.release = draftProvider;
