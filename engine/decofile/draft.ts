@@ -593,3 +593,29 @@ export async function resolveDraftForRequest(
   if (!isDraftHostAllowed(draftHostFromRequest(request), env)) return null;
   return resolveDraftDecofile({ pointer, env, fetchImpl: options.fetchImpl });
 }
+
+/**
+ * Splits a preview editor's `{ __props, __decofile }` body (`/live/previews`).
+ * The inline decofile replaces EVERY block for that render, app configs
+ * included, so it is honoured only when the request also carries a draft grant
+ * that resolves (see `resolveDraftForRequest`). Otherwise it is dropped and
+ * `__props` render against the published release like any other preview props.
+ */
+export async function inlineDecofileFromProps(
+  // deno-lint-ignore no-explicit-any
+  props: any,
+  request: Request,
+  options?: ResolveDraftForRequestOptions,
+  // deno-lint-ignore no-explicit-any
+): Promise<{ props: any; decofile: Record<string, unknown> | null }> {
+  if (!props?.__decofile) return { props, decofile: null };
+  const { __decofile: decofile, __props } = props;
+  const granted = await resolveDraftForRequest(request, options).catch(() =>
+    null
+  );
+  if (!granted) return { props: __props, decofile: null };
+  return {
+    props: __props,
+    decofile: typeof decofile === "string" ? JSON.parse(decofile) : decofile,
+  };
+}

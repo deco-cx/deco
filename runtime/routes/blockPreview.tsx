@@ -2,6 +2,7 @@
 /** @jsxImportSource preact */
 
 import type { Page } from "../../blocks/page.tsx";
+import { inlineDecofileFromProps } from "../../engine/decofile/draft.ts";
 import { fromJSON } from "../../engine/decofile/fetcher.ts";
 import { bodyFromUrl } from "../../utils/http.ts";
 import { createHandler, type DecoMiddlewareContext } from "../middleware.ts";
@@ -88,21 +89,19 @@ export const handler = createHandler(async (
 export const render = async (
   previewUrl: string,
   // deno-lint-ignore no-explicit-any
-  props: any,
+  rawProps: any,
   req: Request,
   ctx: DecoMiddlewareContext,
 ) => {
   let timing = ctx.var.monitoring?.timings?.start("load-data");
 
-  // Check if __decofile exists in props and replace the resolver with one using the new decofile
+  // Replace the resolver with one using the inline decofile, if granted.
   let state = ctx.var;
-  if (props?.__decofile) {
-    const { __decofile: decofile, __props } = props;
-
-    props = __props;
-    const decofileData = typeof decofile === "string"
-      ? JSON.parse(decofile)
-      : decofile;
+  const { props, decofile: decofileData } = await inlineDecofileFromProps(
+    rawProps,
+    req,
+  );
+  if (decofileData) {
     const newDecofileProvider = fromJSON(decofileData);
 
     // Get the current resolver from the runtime

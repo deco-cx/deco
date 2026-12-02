@@ -4,6 +4,7 @@ import {
   clearDraftCache,
   DEFAULT_PREVIEW_API_DOMAINS,
   draftPointerFromRequest,
+  inlineDecofileFromProps,
   isDraftHostAllowed,
   isDraftPreviewEnabled,
   parseDraftPointer,
@@ -736,6 +737,38 @@ Deno.test("resolveDraftForRequest", async (t) => {
       null,
     );
     assertEquals(called, false);
+  });
+});
+
+Deno.test("inline __decofile is honoured only with a draft grant", async () => {
+  clearDraftCache();
+  const decofile = { site: { __resolveType: "site/apps/site.ts" } };
+  const body = { __props: { path: "/" }, __decofile: decofile };
+  const preview =
+    "https://preview.example/live/previews/website/pages/Page.tsx";
+  const headers = { host: "preview.example" };
+  const opts = {
+    env: ENV_ON,
+    fetchImpl: (() => Promise.resolve(jsonResponse({}))) as typeof fetch,
+  };
+
+  // anonymous: the decofile is dropped, __props still render
+  assertEquals(
+    await inlineDecofileFromProps(
+      body,
+      new Request(preview, { headers }),
+      opts,
+    ),
+    { props: { path: "/" }, decofile: null },
+  );
+  // the draft pointer Studio appends to the render URL
+  const granted = new Request(
+    `${preview}?__draft=${encodeURIComponent(`${P}@v1`)}`,
+    { headers },
+  );
+  assertEquals(await inlineDecofileFromProps(body, granted, opts), {
+    props: { path: "/" },
+    decofile,
   });
 });
 
