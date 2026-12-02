@@ -2,6 +2,7 @@
 /** @jsxImportSource preact */
 
 import type { Page } from "../../blocks/page.tsx";
+import { Context } from "../../deco.ts";
 import { inlineDecofileFromProps } from "../../engine/decofile/draft.ts";
 import { fromJSON } from "../../engine/decofile/fetcher.ts";
 import { bodyFromUrl } from "../../utils/http.ts";
@@ -100,6 +101,7 @@ export const render = async (
   const { props, decofile: decofileData } = await inlineDecofileFromProps(
     rawProps,
     req,
+    { allowLocalApi: Context.active().platform === "localhost" },
   );
   if (decofileData) {
     const newDecofileProvider = fromJSON(decofileData);

@@ -740,17 +740,23 @@ Deno.test("resolveDraftForRequest", async (t) => {
   });
 });
 
-Deno.test("inline __decofile is honoured only with a draft grant", async () => {
+Deno.test("inline __decofile is honoured only with a Studio draft grant", async () => {
   clearDraftCache();
   const decofile = { site: { __resolveType: "site/apps/site.ts" } };
   const body = { __props: { path: "/" }, __decofile: decofile };
   const preview =
     "https://preview.example/live/previews/website/pages/Page.tsx";
   const headers = { host: "preview.example" };
+  // every fetch "succeeds": only the pointer decides
   const opts = {
     env: ENV_ON,
     fetchImpl: (() => Promise.resolve(jsonResponse({}))) as typeof fetch,
   };
+  const withPointer = (pointer: string) =>
+    new Request(`${preview}?__draft=${encodeURIComponent(pointer)}`, {
+      headers,
+    });
+  const dropped = { props: { path: "/" }, decofile: null };
 
   // anonymous: the decofile is dropped, __props still render
   assertEquals(
@@ -759,17 +765,29 @@ Deno.test("inline __decofile is honoured only with a draft grant", async () => {
       new Request(preview, { headers }),
       opts,
     ),
-    { props: { path: "/" }, decofile: null },
+    dropped,
   );
-  // the draft pointer Studio appends to the render URL
-  const granted = new Request(
-    `${preview}?__draft=${encodeURIComponent(`${P}@v1`)}`,
-    { headers },
+  // 2xx sources that prove no grant: the site's own loopback `/.decofile`,
+  // a non-API Studio path, a sandbox host under `.decocms.com`
+  for (
+    const pointer of [
+      "127.0.0.1:8000/.decofile@x",
+      "localhost:8000/api/o/decofile/m/b?token=t@x",
+      "studio.decocms.com/.well-known/openid-configuration@x",
+      "h.preview.decocms.com/api/o/decofile/m/b?token=t@x",
+    ]
+  ) {
+    assertEquals(
+      await inlineDecofileFromProps(body, withPointer(pointer), opts),
+      dropped,
+      pointer,
+    );
+  }
+  // the Studio grant the editor appends to the render URL
+  assertEquals(
+    await inlineDecofileFromProps(body, withPointer(`${P}@v1`), opts),
+    { props: { path: "/" }, decofile },
   );
-  assertEquals(await inlineDecofileFromProps(body, granted, opts), {
-    props: { path: "/" },
-    decofile,
-  });
 });
 
 Deno.test("applyDraftCookie", async (t) => {
