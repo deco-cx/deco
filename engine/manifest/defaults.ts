@@ -34,6 +34,7 @@ const EXTERNALLY_INVOKABLE_TYPES = new Set(["loaders", "actions", "functions"]);
 /**
  * Follows saved-block references (`resolvables[x].__resolveType`) until it
  * reaches a resolver, so a saved block is typed by the module it instantiates.
+ * Saved blocks win over resolvers of the same name, as in `resolveWithType`.
  */
 const resolverFor = (
   resolveType: string,
@@ -41,12 +42,11 @@ const resolverFor = (
 ): Resolver | undefined => {
   let current = resolveType;
   for (let i = 0; i < MAX_SELECT_BLOCK_DEPTH; i++) {
-    const resolver = resolvers[current];
-    if (resolver !== undefined) {
-      return resolver;
+    if (!(current in resolvables)) {
+      return resolvers[current];
     }
     const resolvable = resolvables[current];
-    if (!resolvable || !isResolvable(resolvable)) {
+    if (!isResolvable(resolvable)) {
       return undefined;
     }
     current = resolvable.__resolveType;

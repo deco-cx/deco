@@ -12,6 +12,7 @@ import defaults from "../manifest/fresh.ts";
 import { RequestContext } from "../../deco.ts";
 import { HttpError } from "../errors.ts";
 import { payloadForFunc } from "../../utils/invoke.server.ts";
+import { payloadToResolvable } from "../../runtime/features/invoke.ts";
 
 Deno.test(".with({ release }) does not inherit stale resolve hints", async () => {
   // Hints are cached by resolveType (block id) and derived from the release's
@@ -101,22 +102,35 @@ Deno.test("external invoke only runs loaders and actions", async () => {
   const release = fromJSON({
     site: { __resolveType: "site/apps/site.ts" },
     "Saved Loader": { __resolveType: "site/loaders/x.ts" },
+    // a saved block shadowing a loader path resolves to the app, not the loader
+    "site/loaders/y.ts": { __resolveType: "site/apps/site.ts" },
   });
   const resolver = new ReleaseResolver<BaseContext>({ release, resolvers });
-  const invoke = (key: string, source?: "external") =>
+  // what the HTTP routes resolve (path key, and a nested batch entry)
+  const http = (key: string) =>
     resolver.resolve<unknown>(
-      payloadForFunc({ key, props: {} } as never, source),
+      payloadToResolvable({ nested: { key, props: {} } } as never),
       {},
     );
 
-  assertEquals(await invoke("site/loaders/x.ts", "external"), { ok: true });
-  assertEquals(await invoke("Saved Loader", "external"), { ok: true });
-  for (const key of ["site", "state", "resolvables", "missing"]) {
-    const err = await assertRejects(() => invoke(key, "external"), HttpError);
+  assertEquals(await http("site/loaders/x.ts"), {
+    nested: { ok: true },
+  });
+  assertEquals(await http("Saved Loader"), { nested: { ok: true } });
+  for (
+    const key of ["site", "state", "resolvables", "site/loaders/y.ts", "nope"]
+  ) {
+    const err = await assertRejects(() => http(key), HttpError);
     assertEquals(err.status, 404, key);
   }
   // server-side ctx.invoke keeps full access
-  assertEquals(await invoke("site"), { apiKey: "secret" });
+  assertEquals(
+    await resolver.resolve<unknown>(
+      payloadForFunc({ key: "site", props: {} } as never),
+      {},
+    ),
+    { apiKey: "secret" },
+  );
 });
 
 Deno.test("dispose() unsubscribes the resolver from its release", () => {
