@@ -1,6 +1,7 @@
 import { type InvocationProxyHandler, newHandler } from "../clients/proxy.ts";
 import type { InvocationFunc } from "../clients/withManifest.ts";
 import type { ResolveOptions } from "../engine/core/mod.ts";
+import type { BlockInvocation } from "../engine/manifest/defaults.ts";
 import type { BaseContext, ResolveFunc } from "../engine/core/resolver.ts";
 import type { AppManifest } from "../types.ts";
 import type { InvocationProxy, InvokeFunction } from "./invoke.types.ts";
@@ -10,11 +11,13 @@ const sanitizer = (str: string | `#${string}`) =>
 
 export const payloadForFunc = <TManifest extends AppManifest = AppManifest>(
   func: InvokeFunction<TManifest>,
+  source?: BlockInvocation["source"],
 ) => ({
   keys: func.select,
   obj: {
     props: func.props,
     block: sanitizer(func.key),
+    source,
     __resolveType: "invoke",
   },
   __resolveType: "selectKeys",

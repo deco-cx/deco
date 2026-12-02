@@ -45,7 +45,8 @@ const isInvokeFunc = (
 };
 
 /**
- * Converts an invoke payload into a resolvable object.
+ * Converts an invoke payload from an HTTP caller into a resolvable object.
+ * Marked `external` so the `invoke` resolver only runs loaders and actions.
  *
  * @param {InvokePayload<any>} p - The invoke payload.
  * @returns {Resolvable} The resolvable object.
@@ -54,7 +55,7 @@ export const payloadToResolvable = (
   p: InvokePayload<any>,
 ): Resolvable => {
   if (isInvokeFunc(p)) {
-    return payloadForFunc(p);
+    return payloadForFunc(p, "external");
   }
 
   const resolvable: Resolvable = {};
