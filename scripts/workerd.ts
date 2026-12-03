@@ -24,11 +24,12 @@ import { SCHEMAS_FILE } from "../runtime/workerd/worker.ts";
 import {
   decofileLocalFiles,
   importResolver,
+  isSiteSource,
+  isSourceRootEntry,
   nodeModeInterop,
   offersItself,
   resolvedTargets,
   rewriteModuleUrls,
-  SITE_MODULE_DIRS,
   siteModuleRegistry,
 } from "./workerd_rewrite.ts";
 
@@ -317,6 +318,19 @@ async function build() {
   }
 }
 
+/** Site files outside dependencies, build output and dot directories. */
+async function* siteSources(): AsyncGenerator<string> {
+  for await (const top of Deno.readDir(ROOT)) {
+    if (!isSourceRootEntry(top.name)) continue;
+    const path = join(ROOT, top.name);
+    if (top.isFile) yield path;
+    else if (top.isDirectory) {
+      for await (const entry of walk(path, { includeDirs: false })) {
+        yield entry.path;
+      }
+    }
+  }
+}
 async function buildServer(
   siteConfig: Record<string, unknown>,
   snapshot: { build_id: string; files: Record<string, string[]> },
@@ -410,17 +424,16 @@ async function buildServer(
   // Site modules a runtime import() may ask for by their own URL (the
   // storefront template's useComponent(import.meta.url) + Component.tsx).
   const offered: Record<string, string> = {};
-  for (const dir of SITE_MODULE_DIRS) {
-    if (!(await exists(join(ROOT, dir)))) continue;
-    for await (const entry of walk(join(ROOT, dir), { includeDirs: false })) {
-      const rel = relative(ROOT, entry.path).replaceAll("\\", "/");
-      const source = await Deno.readTextFile(entry.path);
-      if (offersItself(rel, source)) offered[`/${rel}`] = site(rel);
-      // ...and the site files it names with import.meta.resolve("./x").
-      for (const target of resolvedTargets(rel, source)) {
-        if (await exists(join(ROOT, target))) {
-          offered[`/${target}`] = site(target);
-        }
+  for await (const path of siteSources()) {
+    const rel = relative(ROOT, path).replaceAll("\\", "/");
+    if (!isSiteSource(rel)) continue;
+    const source = await Deno.readTextFile(path);
+    if (offersItself(rel, source)) offered[`/${rel}`] = site(rel);
+    // ...and the site files it names with import.meta.resolve("./x"), from
+    // any site source (an sdk/ hook may name a component).
+    for (const target of resolvedTargets(rel, source)) {
+      if (await exists(join(ROOT, target))) {
+        offered[`/${target}`] = site(target);
       }
     }
   }

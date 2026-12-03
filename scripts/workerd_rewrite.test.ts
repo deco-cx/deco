@@ -5,6 +5,7 @@ import {
   IMPORT_RESOLVER,
   importResolver,
   isSiteModule,
+  isSiteSource,
   moduleMarker,
   nodeModeInterop,
   offersItself,
@@ -180,6 +181,50 @@ Deno.test("resolvedTargets: site files named with import.meta.resolve", () => {
     ),
     [],
   );
+});
+
+Deno.test("resolvedTargets: a call deno fmt wrapped, with a trailing comma", () => {
+  assertEquals(
+    resolvedTargets(
+      "sections/Comments/Manage.tsx",
+      "const Card = import.meta.resolve(\n" +
+        '  "../../components/Comments/CardGroup.tsx",\n);',
+    ),
+    ["components/Comments/CardGroup.tsx"],
+  );
+  // From a hook outside the offerable directories.
+  assertEquals(
+    resolvedTargets(
+      "sdk/cart/useToast.ts",
+      'useComponent(import.meta.resolve("../../components/minicart/Toast.tsx"), {});',
+    ),
+    ["components/minicart/Toast.tsx"],
+  );
+});
+
+Deno.test("isSiteSource: site code in any directory, not deps or build output", () => {
+  for (
+    const p of [
+      "sdk/cart/useToast.ts",
+      "sections/A.tsx",
+      "loaders/x.ts",
+      "a.ts",
+    ]
+  ) {
+    assert(isSiteSource(p), p);
+  }
+  for (
+    const p of [
+      "node_modules/x/index.js",
+      "_fresh/island-a.js",
+      "dist/worker/server/app.js",
+      "static/sw.js",
+      ".deco/blocks/site.json",
+      "sdk/data.json",
+    ]
+  ) {
+    assert(!isSiteSource(p), p);
+  }
 });
 
 Deno.test("rewriteModuleUrls: strings, templates, regexes and comments in site modules keep their text", () => {
