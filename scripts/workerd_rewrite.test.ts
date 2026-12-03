@@ -209,6 +209,10 @@ Deno.test("isSiteSource: site code in any directory, not deps or build output", 
       "sections/A.tsx",
       "loaders/x.ts",
       "a.ts",
+      "sdk/x.mts",
+      "sdk/x.mjs",
+      "sdk/x.cts",
+      "components/static/Banner.tsx",
     ]
   ) {
     assert(isSiteSource(p), p);
@@ -221,6 +225,9 @@ Deno.test("isSiteSource: site code in any directory, not deps or build output", 
       "static/sw.js",
       ".deco/blocks/site.json",
       "sdk/data.json",
+      "sdk/node_modules/x/index.js",
+      "components/.cache/a.tsx",
+      "sdk/.hidden/hook.ts",
     ]
   ) {
     assert(!isSiteSource(p), p);

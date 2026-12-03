@@ -25,6 +25,7 @@ import {
   decofileLocalFiles,
   importResolver,
   isSiteSource,
+  isSourceDir,
   isSourceRootEntry,
   nodeModeInterop,
   offersItself,
@@ -324,13 +325,22 @@ async function* siteSources(): AsyncGenerator<string> {
     if (!isSourceRootEntry(top.name)) continue;
     const path = join(ROOT, top.name);
     if (top.isFile) yield path;
-    else if (top.isDirectory) {
-      for await (const entry of walk(path, { includeDirs: false })) {
-        yield entry.path;
-      }
+    else if (top.isDirectory) yield* sourceFiles(path);
+  }
+}
+
+/** Files under `dir`, pruning dependency trees and dot directories at any
+ *  depth by name (a nested node_modules can be large and holds no site code). */
+async function* sourceFiles(dir: string): AsyncGenerator<string> {
+  for await (const entry of Deno.readDir(dir)) {
+    const path = join(dir, entry.name);
+    if (entry.isFile) yield path;
+    else if (entry.isDirectory && isSourceDir(entry.name)) {
+      yield* sourceFiles(path);
     }
   }
 }
+
 async function buildServer(
   siteConfig: Record<string, unknown>,
   snapshot: { build_id: string; files: Record<string, string[]> },

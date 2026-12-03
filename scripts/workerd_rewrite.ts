@@ -55,12 +55,20 @@ export const NON_SOURCE_DIRS = ["node_modules", "_fresh", "dist", "static"];
 export const isSourceRootEntry = (name: string): boolean =>
   !name.startsWith(".") && !NON_SOURCE_DIRS.includes(name);
 
+/** Whether a nested directory may hold site sources: not a dependency tree
+ *  or a dot directory, at any depth. */
+export const isSourceDir = (name: string): boolean =>
+  !name.startsWith(".") && name !== "node_modules";
+
 /** A site source file whose `import.meta.resolve("./x")` calls name modules
  *  the registry must offer ({@link resolvedTargets}). Any directory, not only
  *  {@link SITE_MODULE_DIRS}: a hook in `sdk/` may name a component for
  *  `useComponent`. Reading a file never runs it. */
-export const isSiteSource = (relPath: string): boolean =>
-  /\.(?:[jt]sx?)$/.test(relPath) && isSourceRootEntry(relPath.split("/")[0]);
+export const isSiteSource = (relPath: string): boolean => {
+  const dirs = relPath.split("/").slice(0, -1);
+  return /\.(?:[cm]?[jt]sx?)$/.test(relPath) &&
+    isSourceRootEntry(relPath.split("/")[0]) && dirs.every(isSourceDir);
+};
 
 /** A `// <path>` line that starts a module in a `deno bundle` output, or null.
  *  Bundles keep no other column-0 line comments (regular comments are dropped;
