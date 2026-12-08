@@ -8,7 +8,12 @@ export {
   runWithExecutionContext,
   waitUntil,
 } from "./context.ts";
-export { type DenoShimOptions, installDenoShim } from "./deno.ts";
+export {
+  type DenoShimOptions,
+  installDenoShim,
+  servedHandler,
+  type ServeHandler,
+} from "./deno.ts";
 export {
   type KVDecofileOptions,
   type KVDecofileProvider,

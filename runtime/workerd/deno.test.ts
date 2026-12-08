@@ -1,6 +1,6 @@
 // deno-lint-ignore-file no-explicit-any
-import { assertEquals } from "@std/assert";
-import { installDenoShim } from "./deno.ts";
+import { assertEquals, assertThrows } from "@std/assert";
+import { installDenoShim, servedHandler } from "./deno.ts";
 
 /**
  * Installs the shim as on workerd (no `Deno`, no `process`), returns it, and
@@ -32,4 +32,22 @@ Deno.test("Deno.test and Deno.bench are no-ops, with .ignore and .only", () => {
     assertEquals(run.ignore("x", fail), undefined);
     assertEquals(run.only("x", fail), undefined);
   }
+});
+
+Deno.test("Deno.serve records the handler instead of listening", async () => {
+  const shim = shimmedDeno();
+  const handler = () => new Response("ok");
+  for (
+    const args of [
+      [handler],
+      [{ handler, port: 8000 }],
+      [{ port: 8000 }, handler],
+    ]
+  ) {
+    (globalThis as any)[Symbol.for("deco.workerd.servedHandler")] = undefined;
+    const server = shim.serve(...args);
+    assertEquals(servedHandler(), handler);
+    await server.shutdown();
+  }
+  assertThrows(() => shim.serve({ port: 8000 }), TypeError);
 });

@@ -4,6 +4,13 @@ Experimental. These helpers let an existing Fresh + deco site run inside a
 Cloudflare Worker without rewriting it. The site is bundled with `deno bundle`
 and runs on workerd with `nodejs_compat`.
 
+A site without Fresh (no `fresh.gen.ts`) whose `main.ts` serves deco with
+`Deno.serve` (the HTMX template: `Deco.init` with the HTMX bindings) builds the
+same way, minus the Fresh snapshot: the Worker app imports `main.ts`, and the
+handler it gives `Deno.serve` answers the Worker's requests. Its `deno task
+build` (tailwind) is still needed before `worker:build` when it generates
+`static/` files.
+
 ## Opt in from a site
 
 A site opts in with a `wrangler.jsonc` and two tasks. Nothing changes for the
@@ -67,7 +74,8 @@ request runs the Worker.
   (`files`). Writes go to an ephemeral overlay, but `Deno.permissions` reports
   `write` as denied, so a disk cache (`WEB_CACHE_ENGINE=FILE_SYSTEM`) falls back
   to the Cache API instead of filling the isolate's memory. Subprocesses,
-  `Deno.serve`, KV and cron throw `Deno.errors.NotSupported`.
+  sockets, KV and cron throw `Deno.errors.NotSupported`. `Deno.serve` records
+  its handler instead of listening (`servedHandler()`).
   `Deno.upgradeWebSocket` uses `WebSocketPair`. `Deno.test` and `Deno.bench`
   (and their `.ignore` / `.only` forms) are no-ops, as outside `deno test`, so a
   test file that ends up in the manifest loads cleanly.
