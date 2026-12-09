@@ -1,5 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { DecofileProvider } from "../../engine/decofile/provider.ts";
+import { waitUntil } from "./context.ts";
+import { installWorkerTelemetry } from "./telemetry.ts";
 import {
   createWorker,
   pageCacheVersion,
@@ -189,5 +191,39 @@ Deno.test("createWorker: one KV decofile provider per boot attempt (a retry neve
   } finally {
     delete g[WRAP];
     g.fetch = originalFetch;
+  }
+});
+
+Deno.test("createWorker: telemetry of work left for after the response is sent too", async () => {
+  const { signals } = installWorkerTelemetry();
+  let buffered = 0, sent = 0;
+  signals.set("test", {
+    intervalMs: 0,
+    pending: () => buffered > 0,
+    flush: () => (sent += buffered, buffered = 0, Promise.resolve()),
+  });
+  const background = deferred<void>();
+  const worker = createWorker({
+    files: {},
+    pageCache: false,
+    boot: () =>
+      Promise.resolve(() => {
+        waitUntil(background.promise.then(() => void buffered++));
+        return Promise.resolve(new Response("ok"));
+      }),
+  });
+  const originalFetch = globalThis.fetch;
+  const request = ctx();
+  try {
+    const res = await worker.fetch(new Request("http://site/"), {}, request);
+    assertEquals(await res.text(), "ok");
+    assertEquals(sent, 0);
+    background.resolve();
+    // Flushing adds its own work to the request while it settles.
+    for (let i = 0; i < request.kept.length; i++) await request.kept[i];
+    assertEquals(sent, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    signals.delete("test");
   }
 });

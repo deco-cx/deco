@@ -13,7 +13,7 @@ const setup = (intervalMs = 5_000) => {
     pending: () => pending,
     flush: () => (sent++, Promise.resolve()),
   };
-  const flush = createFlusher({ signals: new Set([signal]) }, {
+  const flush = createFlusher({ signals: new Map([["logs", signal]]) }, {
     now: () => time,
     sleep: (ms) => new Promise((end) => waits.push({ ms, end })),
   });
@@ -88,14 +88,43 @@ Deno.test("flusher: never waits longer than waitUntil allows", async () => {
   assertEquals(t.kept.length, 2);
 });
 
-Deno.test("flusher: a failed export is swallowed", async () => {
+Deno.test("flusher: a request at the end of the interval replaces the waiting one", async () => {
+  const t = setup();
+  t.request();
+  await t.settle();
+  t.at(2_000);
+  t.request(); // waits until 5 000
+  t.at(5_000);
+  t.request(); // sends now
+  await t.settle();
+  assertEquals(t.sent(), 2); // not 3
+  // Records that come after that export get their own.
+  t.at(5_001);
+  t.request();
+  assertEquals(t.waits.map(({ ms }) => ms), [0, 3_000, 0, 4_999]);
+});
+
+Deno.test("flusher: a failed export is dropped, with one warning", async () => {
   const kept: Promise<unknown>[] = [];
-  createFlusher({
-    signals: new Set([{
+  const warnings: unknown[] = [];
+  let calls = 0;
+  const flush = createFlusher({
+    signals: new Map([["traces", {
       intervalMs: 0,
       pending: () => true,
-      flush: () => Promise.reject(new Error("no")),
-    }]),
-  })({ waitUntil: (p) => void kept.push(p) });
-  assertEquals(await Promise.all(kept), [undefined]);
+      flush: () => (calls++, Promise.reject(new Error("no"))),
+    }]]),
+  });
+  const { warn } = console;
+  console.warn = (message: unknown) => void warnings.push(message);
+  try {
+    for (let i = 0; i < 2; i++) {
+      flush({ waitUntil: (p) => void kept.push(p) });
+      await Promise.all(kept);
+    }
+  } finally {
+    console.warn = warn;
+  }
+  assertEquals(calls, 2);
+  assertEquals(warnings, ["[deco/otel] could not send traces: no"]);
 });

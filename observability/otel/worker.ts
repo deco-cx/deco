@@ -39,31 +39,19 @@ const exporterFor = (
   const url = Deno.env.get(`DECO_OTEL_${signal.toUpperCase()}_ENDPOINT`);
   if (!url) return undefined;
   const authorization = Deno.env.get("DECO_OTEL_AUTH_TOKEN");
-  let warned = false;
-  // `console`, not deco's logger: its records would be exported as well. One
-  // line per isolate, never with the token.
-  const warn = (why: string) => {
-    if (warned) return;
-    warned = true;
-    console.warn(`[deco/otel] could not send ${signal}: ${why}`);
-  };
   return async (body) => {
     if (!body) return;
-    try {
-      const res = await telemetry.fetch(url, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...authorization ? { authorization } : {},
-        },
-        body: body as BodyInit,
-        signal: AbortSignal.timeout(EXPORT_TIMEOUT_MS),
-      });
-      await res.body?.cancel();
-      if (!res.ok) warn(`HTTP ${res.status}`);
-    } catch (err) {
-      warn((err as Error)?.message ?? String(err));
-    }
+    const res = await telemetry.fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...authorization ? { authorization } : {},
+      },
+      body: body as BodyInit,
+      signal: AbortSignal.timeout(EXPORT_TIMEOUT_MS),
+    });
+    await res.body?.cancel();
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
   };
 };
 
@@ -96,6 +84,19 @@ class Buffer<T> {
   }
 }
 
+/** The signal's buffer. The same one when the site boots again after a failed
+ *  boot, so the failed boot's records are still sent. */
+const bufferFor = <T>(
+  { signals }: WorkerTelemetry,
+  signal: Signal,
+  send: (records: T[]) => Promise<void>,
+): Buffer<T> => {
+  const buffer = signals.get(signal) as Buffer<T> | undefined ??
+    new Buffer<T>(signal, send);
+  signals.set(signal, buffer);
+  return buffer;
+};
+
 export interface WorkerLogProcessor {
   onEmit(record: ReadableLogRecord): void;
   forceFlush(): Promise<void>;
@@ -108,11 +109,11 @@ export const workerLogProcessor = (
 ): WorkerLogProcessor | undefined => {
   const post = telemetry && exporterFor(telemetry, "logs");
   if (!post) return undefined;
-  const buffer = new Buffer<ReadableLogRecord>(
+  const buffer = bufferFor<ReadableLogRecord>(
+    telemetry,
     "logs",
     (records) => post(JsonLogsSerializer.serializeRequest(records)),
   );
-  telemetry.signals.add(buffer);
   return {
     onEmit: (record) => buffer.add(record),
     forceFlush: () => buffer.flush(),
@@ -133,11 +134,11 @@ export const workerSpanProcessor = (
 ): WorkerSpanProcessor | undefined => {
   const post = telemetry && exporterFor(telemetry, "traces");
   if (!post) return undefined;
-  const buffer = new Buffer<ReadableSpan>(
+  const buffer = bufferFor<ReadableSpan>(
+    telemetry,
     "traces",
     (spans) => post(JsonTraceSerializer.serializeRequest(spans)),
   );
-  telemetry.signals.add(buffer);
   return {
     onStart: () => {},
     onEnd: (span) => {
@@ -179,7 +180,7 @@ export const workerMetricReader = (
   const post = telemetry && exporterFor(telemetry, "metrics");
   if (!post) return undefined;
   const reader = new WorkerMetricReader();
-  telemetry.signals.add({
+  telemetry.signals.set("metrics", {
     intervalMs: METRICS_INTERVAL_MS,
     pending: () => true,
     flush: async () => {

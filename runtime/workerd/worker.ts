@@ -240,10 +240,16 @@ export function createWorker(
   };
   return {
     async fetch(req, env, ctx) {
+      const flush = () => flushTelemetry(ctx);
+      // Work left for after the response (a stale page rendered again) logs when
+      // the flush below has already run: flush again when it settles.
+      const flushing: ExecutionContextLike = {
+        waitUntil: (promise) => ctx.waitUntil(promise.finally(flush)),
+      };
       try {
-        return await worker.fetch(req, env, ctx);
+        return await worker.fetch(req, env, flushing);
       } finally {
-        flushTelemetry(ctx);
+        flush();
       }
     },
   };

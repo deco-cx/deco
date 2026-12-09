@@ -1,5 +1,5 @@
 // deno-lint-ignore-file no-explicit-any
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { installWorkerTelemetry } from "../../runtime/workerd/telemetry.ts";
 
 const ENV = {
@@ -34,7 +34,7 @@ const boot = async () => {
     answer: (s: number) => void (status = s),
     flush: async () => {
       sent.length = 0;
-      for (const signal of telemetry.signals) {
+      for (const signal of telemetry.signals.values()) {
         if (signal.pending()) await signal.flush();
       }
       return [...sent];
@@ -71,7 +71,7 @@ Deno.test("on a Worker, logs, spans and metrics are sent on flush", async () => 
   assertEquals(point(bySignal.metrics.body).dataPoints[0].asDouble, 2);
   assertEquals(point(bySignal.metrics.body).aggregationTemporality, 1); // delta
 
-  // What was sent is gone; the export itself was not traced.
+  // What was sent is gone.
   assertEquals(await deco.flush(), []);
 
   // Delta: only what came since.
@@ -80,28 +80,60 @@ Deno.test("on a Worker, logs, spans and metrics are sent on flush", async () => 
   assertEquals(point(metrics.body).dataPoints[0].asDouble, 3);
 });
 
-Deno.test("a full buffer and a rejected export never throw; one warning, no token", async () => {
+Deno.test("a full buffer drops the rest; a refused export rejects, without the token", async () => {
   const deco = await boot();
   const warnings: string[] = [];
   const { warn } = console, { log } = console;
   console.warn = (...args: unknown[]) => void warnings.push(args.join(" "));
   console.log = () => {};
   try {
-    deco.answer(401);
     for (let i = 0; i < 1_200; i++) deco.logger.info(`log ${i}`);
     const [logs] = await deco.flush();
     assertEquals(
       logs.body.resourceLogs[0].scopeLogs[0].logRecords.length,
       1_000,
     );
+    deco.answer(401);
     deco.logger.info("again");
-    await deco.flush();
+    const { message } = await assertRejects(() => deco.flush(), Error);
+    assertEquals(message, "HTTP 401");
+    deco.answer(200);
   } finally {
     console.warn = warn;
     console.log = log;
   }
   assertEquals(warnings, [
     "[deco/otel] dropped 200 logs: buffer full",
-    "[deco/otel] could not send logs: HTTP 401",
   ]);
+});
+
+Deno.test("a site that boots again keeps one signal of each, and the failed boot's records", async () => {
+  const deco = await boot();
+  const { workerLogProcessor, workerMetricReader } = await import(
+    "./worker.ts"
+  );
+  const telemetry = installWorkerTelemetry();
+  const failedBoot = telemetry.signals.get("metrics")!;
+  const { log } = console;
+  console.log = () => {};
+  try {
+    deco.logger.error("boot failed");
+  } finally {
+    console.log = log;
+  }
+  workerLogProcessor();
+  workerMetricReader();
+  assertEquals([...telemetry.signals.keys()].sort(), [
+    "logs",
+    "metrics",
+    "traces",
+  ]);
+  assert(telemetry.signals.get("metrics") !== failedBoot);
+  // No MeterProvider was made for the new reader here.
+  telemetry.signals.set("metrics", failedBoot);
+  const [logs] = await deco.flush();
+  assertEquals(
+    logs.body.resourceLogs[0].scopeLogs[0].logRecords[0].body.stringValue,
+    "boot failed",
+  );
 });

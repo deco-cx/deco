@@ -18,14 +18,16 @@ export interface TelemetrySignal {
   intervalMs: number;
   /** Whether there is anything to send. */
   pending(): boolean;
-  /** Sends what is buffered. */
+  /** Sends what is buffered. Rejects when it could not. */
   flush(): Promise<void>;
 }
 
 export interface WorkerTelemetry {
   /** The runtime's own `fetch`: an export must not be traced or logged. */
   fetch: typeof fetch;
-  signals: Set<TelemetrySignal>;
+  /** By name, so a boot that runs again after a failed one replaces its signals
+   *  instead of adding to them. */
+  signals: Map<string, TelemetrySignal>;
 }
 
 const KEY = Symbol.for("deco.workerd.telemetry");
@@ -41,18 +43,20 @@ export const workerTelemetry = (): WorkerTelemetry | undefined => shared[KEY];
 export const installWorkerTelemetry = (): WorkerTelemetry =>
   shared[KEY] ??= {
     fetch: globalThis.fetch.bind(globalThis),
-    signals: new Set(),
+    signals: new Map(),
   };
 
-/** `waitUntil` gets 30 s after the response: a longer wait is left to a later
- *  request. */
+/** `waitUntil` gets 30 s after the response. A longer wait is left to a later
+ *  request, and what an isolate buffered is lost if none comes: with a 60 s
+ *  interval (metrics), that is the last up to 60 s of an isolate. */
 const MAX_WAIT_MS = 20_000;
 
 /**
  * Schedules the exports a request has to keep alive. Each signal is sent at most
  * once per `intervalMs`: right away when the interval has passed, otherwise one
  * request per interval waits for it to end, so the last records of a quiet
- * isolate are sent too.
+ * isolate are sent too (up to `MAX_WAIT_MS`). A failed export is dropped, with
+ * one warning per signal and isolate.
  *
  * Only timestamps are kept between requests. A flag or a promise would stay set
  * forever if its request were cancelled, and stop the exports for good.
@@ -64,13 +68,16 @@ export function createFlusher(
     sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
   }: { now?: () => number; sleep?: (ms: number) => Promise<void> } = {},
 ): (ctx: ExecutionContextLike) => void {
-  const state = new Map<TelemetrySignal, { sent: number; waiting: number }>();
+  const state = new Map<
+    string,
+    { sent: number; waiting: number; warned: boolean }
+  >();
   return (ctx) => {
-    for (const signal of signals) {
+    for (const [name, signal] of signals) {
       if (!signal.pending()) continue;
-      let s = state.get(signal);
-      if (!s) state.set(signal, s = { sent: -Infinity, waiting: -Infinity });
-      const current = s;
+      const current = state.get(name) ??
+        { sent: -Infinity, waiting: -Infinity, warned: false };
+      state.set(name, current);
       const at = now();
       const wait = Math.max(0, current.sent + signal.intervalMs - at);
       if (wait > 0) {
@@ -79,14 +86,24 @@ export function createFlusher(
       } else {
         current.sent = at;
       }
+      const { sent } = current;
       ctx.waitUntil(
         (async () => {
           // At least one turn of the event loop: spans end after the handler
           // returns its response.
           await sleep(wait);
+          // Another request sent while this one waited, these records included.
+          if (wait > 0 && current.sent !== sent) return;
           current.sent = now();
-          await signal.flush();
-        })().catch(() => {}),
+          await signals.get(name)?.flush();
+        })().catch((err) => {
+          if (current.warned) return;
+          current.warned = true;
+          // `console`, not deco's logger: its records would be exported too.
+          console.warn(
+            `[deco/otel] could not send ${name}: ${err?.message ?? err}`,
+          );
+        }),
       );
     }
   };
