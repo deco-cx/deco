@@ -18,7 +18,9 @@ import { type SamplingOptions, URLBasedSampler } from "./samplers/urlBased.ts";
 
 import { ENV_SITE_NAME } from "../../engine/decofile/constants.ts";
 import { safeImportResolve } from "../../engine/importmap/builder.ts";
+import { workerTelemetry } from "../../runtime/workerd/telemetry.ts";
 import { OpenTelemetryHandler } from "./logger.ts";
+import { workerLogProcessor, workerSpanProcessor } from "./worker.ts";
 
 const tryGetVersionOf = (pkg: string) => {
   try {
@@ -53,9 +55,11 @@ export const resource = Resource.default().merge(
 );
 
 const loggerName = "deco-logger";
-export const OTEL_IS_ENABLED: boolean = Deno.env.has(
-  "OTEL_EXPORTER_OTLP_ENDPOINT",
-);
+/** The SDK's timer-based exporters. Never on a Cloudflare Worker, where a timer
+ *  dies with its request: telemetry goes through `./worker.ts` there. */
+export const OTEL_IS_ENABLED: boolean = !workerTelemetry() &&
+  Deno.env.has("OTEL_EXPORTER_OTLP_ENDPOINT");
+const workerLogs = workerLogProcessor();
 export const logger: Logger = new Logger(loggerName, "INFO", {
   handlers: [
     ...OTEL_IS_ENABLED
@@ -65,6 +69,16 @@ export const logger: Logger = new Logger(loggerName, "INFO", {
         }),
       ]
       : [new log.ConsoleHandler("INFO")],
+    // Next to the console, which is what Cloudflare's own Workers Logs shows.
+    ...workerLogs
+      ? [
+        new OpenTelemetryHandler("INFO", {
+          resourceAttributes: resource.attributes,
+          detectResources: false,
+          processor: workerLogs,
+        }),
+      ]
+      : [],
   ],
 });
 
@@ -140,6 +154,12 @@ if (OTEL_IS_ENABLED) {
   // @ts-ignore: no idea why this is failing, but it should work
   provider.addSpanProcessor(new BatchSpanProcessor(traceExporter));
 
+  provider.register();
+}
+
+const workerSpans = workerSpanProcessor();
+if (workerSpans) {
+  provider.addSpanProcessor(workerSpans);
   provider.register();
 }
 

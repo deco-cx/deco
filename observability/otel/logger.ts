@@ -14,6 +14,7 @@ import {
   hostDetectorSync,
   type Logger,
   LoggerProvider,
+  type LogRecordProcessor,
   logs,
   osDetectorSync,
   type OTLPExporterNodeConfigBase,
@@ -60,11 +61,13 @@ interface HandlerOptions extends log.BaseHandlerOptions {
   processorConfig?: BufferConfig;
   resourceAttributes?: Attributes;
   detectResources?: boolean;
+  /** Replaces the exporter and its batch processor. */
+  processor?: LogRecordProcessor;
 }
 
 export class OpenTelemetryHandler extends log.BaseHandler {
   protected _logger: Logger | undefined;
-  protected _processor: BatchLogRecordProcessor | undefined;
+  protected _processor: LogRecordProcessor | undefined;
 
   #unloadCallback = (() => {
     this.destroy();
@@ -84,13 +87,11 @@ export class OpenTelemetryHandler extends log.BaseHandler {
         ],
     });
 
-    const exporter = options.exporterProtocol === "console"
-      ? new ConsoleLogRecordExporter()
-      : new OTLPLogExporter(options.httpExporterOptions);
-
-    const processor = new BatchLogRecordProcessor(
+    const processor = options.processor ?? new BatchLogRecordProcessor(
       // @ts-ignore: no idea why this is failing, but it should work
-      exporter,
+      options.exporterProtocol === "console"
+        ? new ConsoleLogRecordExporter()
+        : new OTLPLogExporter(options.httpExporterOptions),
       options.processorConfig,
     );
     this._processor = processor;

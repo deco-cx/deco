@@ -174,6 +174,32 @@ before Cloudflare's cache, so without help every visit would render the page.
 
 Turn it off with `DECO_WORKER_PAGE_CACHE=false` (or `pageCache: false`).
 
+## Telemetry
+
+deco's logs (`logger`), spans and metrics are sent over OTLP/HTTP (JSON) with
+the env vars the control plane sets on a Worker, the same `@decocms/blocks`
+reads:
+
+| Env var | What |
+| --- | --- |
+| `DECO_OTEL_LOGS_ENDPOINT`, `DECO_OTEL_TRACES_ENDPOINT`, `DECO_OTEL_METRICS_ENDPOINT` | the full URL of each signal; a signal without one is off |
+| `DECO_OTEL_AUTH_TOKEN` (secret) | the `authorization` header, as is (`Bearer ...`) |
+
+The SDK's batch exporters, which `OTEL_EXPORTER_OTLP_ENDPOINT` turns on
+elsewhere, export on a timer, and on workerd a timer dies with the request that
+set it: nothing was ever sent. So that variable is ignored on a Worker. The site
+bundle only buffers (`observability/otel/worker.ts`) and `createWorker` sends
+after the response, in `waitUntil` (`telemetry.ts`): logs and spans at most every
+5 s per isolate, metrics at most every 60 s. Metrics are delta, except up-down
+counters, which are cumulative. Exports only happen around requests: logs and
+spans still buffered wait for the interval in the last request's `waitUntil`,
+but 60 s is longer than `waitUntil` allows, so the metrics of an isolate's last
+minute are lost when no later request reaches it. Between two exports at most
+1000 logs and 1000 spans are kept, and a failed export is dropped, with one
+console warning per signal and isolate. Logs still go to the console as well, where
+Cloudflare's Workers Logs picks them up. `OTEL_SAMPLING_CONFIG` samples spans as
+on Deno. `console.*` calls in site code are not exported, as on Deno.
+
 ## Constraints a site bundle has to respect
 
 - workerd runs every module body in "global scope", where timers, random values
