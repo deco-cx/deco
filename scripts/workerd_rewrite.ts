@@ -47,6 +47,29 @@ export const IMPORT_RESOLVER = "__decoSiteImport";
  *  are imported. */
 export const SITE_MODULE_DIRS = ["components", "sections", "islands"];
 
+/** Top-level directories never read for `import.meta.resolve` calls:
+ *  dependencies and build output (dot directories are skipped too). */
+export const NON_SOURCE_DIRS = ["node_modules", "_fresh", "dist", "static"];
+
+/** Whether a top-level entry of the site root may hold site sources. */
+export const isSourceRootEntry = (name: string): boolean =>
+  !name.startsWith(".") && !NON_SOURCE_DIRS.includes(name);
+
+/** Whether a nested directory may hold site sources: not a dependency tree
+ *  or a dot directory, at any depth. */
+export const isSourceDir = (name: string): boolean =>
+  !name.startsWith(".") && name !== "node_modules";
+
+/** A site source file whose `import.meta.resolve("./x")` calls name modules
+ *  the registry must offer ({@link resolvedTargets}). Any directory, not only
+ *  {@link SITE_MODULE_DIRS}: a hook in `sdk/` may name a component for
+ *  `useComponent`. Reading a file never runs it. */
+export const isSiteSource = (relPath: string): boolean => {
+  const dirs = relPath.split("/").slice(0, -1);
+  return /\.(?:[cm]?[jt]sx?)$/.test(relPath) &&
+    isSourceRootEntry(relPath.split("/")[0]) && dirs.every(isSourceDir);
+};
+
 /** A `// <path>` line that starts a module in a `deno bundle` output, or null.
  *  Bundles keep no other column-0 line comments (regular comments are dropped;
  *  kept ones are indented or are `/*` blocks). */
@@ -580,7 +603,8 @@ export function resolvedTargets(relPath: string, source: string): string[] {
   const out: string[] = [];
   for (
     const m of codeOf(source, false).matchAll(
-      /import\.meta\.resolve\(\s*(["'`])(\.{1,2}\/[^"'`$]+)\1\s*\)/g,
+      // deno fmt leaves a trailing comma when it wraps a long call.
+      /import\.meta\.resolve\(\s*(["'`])(\.{1,2}\/[^"'`$]+)\1\s*,?\s*\)/g,
     )
   ) {
     const parts = [...dir];
