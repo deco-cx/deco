@@ -1,13 +1,14 @@
 /**
- * Builds and runs a Fresh + deco site as a Cloudflare Worker (experimental).
- * Run it from the site root:
+ * Builds and runs a deco site as a Cloudflare Worker (experimental): a Fresh
+ * site, or a site without Fresh whose `main.ts` calls `Deno.serve` (the HTMX
+ * template). Run it from the site root:
  *
  *   deno eval 'import "@deco/deco/scripts/workerd"' -- init   # wrangler.jsonc
  *   deno eval 'import "@deco/deco/scripts/workerd"' -- build  # dist/worker
  *   deno eval 'import "@deco/deco/scripts/workerd"' -- dev    # wrangler dev
  *
- * `build` needs the Fresh snapshot in _fresh/ (`deno task build`) and Deno
- * >= 2.4 (`deno bundle`). Output:
+ * `build` needs Deno >= 2.4 (`deno bundle`) and, for a Fresh site, the Fresh
+ * snapshot in _fresh/ (`deno task build`). Output:
  *
  *   dist/worker/server/index.js  Worker entry (createWorker from ./workerd)
  *   dist/worker/server/app.js    the site: Fresh + deco + apps, one bundle
@@ -29,6 +30,7 @@ import {
   resolvedTargets,
   rewriteModuleUrls,
   SITE_MODULE_DIRS,
+  SITE_MODULES_KEY,
   siteModuleRegistry,
 } from "./workerd_rewrite.ts";
 
@@ -49,8 +51,12 @@ const ISLANDS_HEADERS = `/_frsh/js/*
 /** Workers Static Assets limit on `_headers` rules. */
 const MAX_HEADER_RULES = 100;
 
-/** The site's `_headers` files (if any) followed by the islands rule. */
-const mergeHeaders = async (sources: string[]): Promise<string> => {
+/** The site's `_headers` files (if any), followed by the islands rule when the
+ *  site has islands (Fresh). */
+const mergeHeaders = async (
+  sources: string[],
+  islands: boolean,
+): Promise<string> => {
   const parts: string[] = [];
   for (const source of sources) {
     if (await exists(source)) {
@@ -62,14 +68,17 @@ const mergeHeaders = async (sources: string[]): Promise<string> => {
     parts.join("\n").split("\n").filter((line) =>
       line.trim() !== "" && !/^\s/.test(line) && !line.startsWith("#")
     ).length;
-  if (rules + 1 > MAX_HEADER_RULES) {
+  if (rules + (islands ? 1 : 0) > MAX_HEADER_RULES) {
     fail(
-      `static/_headers has ${rules} rules; adding the islands cache rule ` +
-        `would exceed the ${MAX_HEADER_RULES}-rule limit of Workers Static ` +
+      `static/_headers has ${rules} rules` +
+        (islands
+          ? "; adding the islands cache rule would exceed "
+          : ", over ") +
+        `the ${MAX_HEADER_RULES}-rule limit of Workers Static ` +
         "Assets. Merge some rules (e.g. into a wildcard).",
     );
   }
-  return [...parts, ISLANDS_HEADERS].join("\n\n");
+  return [...parts, ...islands ? [ISLANDS_HEADERS] : []].join("\n\n");
 };
 /** Deno.cwd() inside the Worker. */
 const APP_ROOT = "/app";
@@ -223,11 +232,19 @@ const wrapInBoot = async (path: string, selfUrl: string) => {
   );
 };
 
+/** A Fresh site has `fresh.gen.ts`; without it, the site's `main.ts` serves
+ *  with `Deno.serve` (e.g. deco's HTMX bindings). */
+const isFreshSite = () => exists(join(ROOT, "fresh.gen.ts"));
+
 async function build() {
   const minify = !Deno.args.includes("--no-minify");
   const siteConfig = await readSiteConfig();
-  if (!(await exists(join(FRESH, "snapshot.json")))) {
+  const fresh = await isFreshSite();
+  if (fresh && !(await exists(join(FRESH, "snapshot.json")))) {
     fail("missing _fresh/snapshot.json, run `deno task build` first");
+  }
+  if (!fresh && !(await exists(join(ROOT, "main.ts")))) {
+    fail("no fresh.gen.ts and no main.ts: nothing to serve");
   }
   if (!siteConfig.imports?.["deco/"]) {
     fail('the site import map needs "deco/" (used by deco/plugins/deco.ts)');
@@ -240,16 +257,22 @@ async function build() {
   // 1. Static assets: static/ and the Fresh islands.
   if (await exists(join(ROOT, "static"))) {
     await copy(join(ROOT, "static"), ASSETS, { overwrite: true });
+  } else {
+    await Deno.mkdir(ASSETS, { recursive: true });
   }
-  const snapshot = JSON.parse(
-    await Deno.readTextFile(join(FRESH, "snapshot.json")),
-  ) as { build_id: string; files: Record<string, string[]> };
-  const islandsDir = join(ASSETS, "_frsh", "js", snapshot.build_id);
-  await Deno.mkdir(islandsDir, { recursive: true });
-  for (const file of Object.keys(snapshot.files)) {
-    await Deno.copyFile(join(FRESH, file), join(islandsDir, file));
+  const snapshot = fresh
+    ? JSON.parse(
+      await Deno.readTextFile(join(FRESH, "snapshot.json")),
+    ) as Snapshot
+    : undefined;
+  if (snapshot) {
+    const islandsDir = join(ASSETS, "_frsh", "js", snapshot.build_id);
+    await Deno.mkdir(islandsDir, { recursive: true });
+    for (const file of Object.keys(snapshot.files)) {
+      await Deno.copyFile(join(FRESH, file), join(islandsDir, file));
+    }
   }
-  if (await exists(join(FRESH, "static"))) {
+  if (fresh && await exists(join(FRESH, "static"))) {
     await copy(join(FRESH, "static"), ASSETS, { overwrite: true });
   }
   // Workers Static Assets answers these files before the Worker runs, so it
@@ -261,8 +284,9 @@ async function build() {
     join(ASSETS, "_headers"),
     await mergeHeaders([
       join(ROOT, "static", "_headers"),
-      join(FRESH, "static", "_headers"),
-    ]),
+      // Without Fresh, _fresh/ can only be a leftover.
+      ...fresh ? [join(FRESH, "static", "_headers")] : [],
+    ], fresh),
   );
 
   // A copy of the site config for the deno subprocesses (schemas, bundles),
@@ -317,16 +341,83 @@ async function build() {
   }
 }
 
+type Snapshot = { build_id: string; files: Record<string, string[]> };
+
+type Site = (file: string) => string;
+type Registry = { imports: string; register: string };
+
+/** The app of a Fresh site: Fresh's handler over the site manifest. */
+const freshApp = (site: Site, registry: Registry) =>
+  `import { createHandler } from "$fresh/server.ts";
+import { Context } from "@deco/deco";
+import { freshForWorkerd } from "@deco/deco/workerd";
+import * as DispatchAsyncRender from "deco/runtime/fresh/islands/DispatchAsyncRender.tsx";
+import manifest from "${site("fresh.gen.ts")}";
+import config from "${site("fresh.config.ts")}";
+${registry.imports}
+
+${registry.register}
+
+export async function createApp() {
+  const app = freshForWorkerd(manifest, config, {
+    pluginIslands: { "DispatchAsyncRender.tsx": DispatchAsyncRender },
+    root: "${APP_ROOT}",
+  });
+  const handler = await createHandler(app.manifest, app.config);
+  // Finish deco's boot (decofile, app install) in the request that started
+  // it: workerd cancels a request's pending I/O when the request ends, so a
+  // first request answered early (a middleware 403, a static file) would
+  // leave the boot hanging for every later request. The deco Fresh plugin
+  // starts Deco.init on import; it sets the runtime once it has the context.
+  const deadline = Date.now() + 30_000;
+  while (!Context.active().runtime) {
+    if (Date.now() > deadline) {
+      // A boot failure: createWorker retries it on the next request.
+      throw new Error("deco did not initialize within 30s");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await Context.active().runtime;
+  return handler;
+}
+`;
+
+/**
+ * The app of a site whose `main.ts` serves with `Deno.serve` (no Fresh): the
+ * Deno shim records the handler instead of listening (`servedHandler`).
+ * `main.ts` awaits deco's boot before it calls `Deno.serve`, so importing it
+ * finishes the boot in the request that started it.
+ *
+ * `main.ts` runs as it is imported and may already ask for a site module, so
+ * the registry is a module of its own, evaluated first. So may the modules of
+ * the site manifest: it is registered by a second one (`manifest.ts`).
+ */
+const serveApp = (site: Site) =>
+  `import { servedHandler } from "@deco/deco/workerd";
+import "./registry.ts";
+import "./manifest.ts";
+import "${site("main.ts")}";
+
+export function createApp() {
+  const handler = servedHandler();
+  if (!handler) throw new Error("main.ts did not call Deno.serve");
+  return handler;
+}
+`;
+
 async function buildServer(
   siteConfig: Record<string, unknown>,
-  snapshot: { build_id: string; files: Record<string, string[]> },
+  /** The Fresh snapshot; absent for a site that serves with `Deno.serve`. */
+  snapshot: Snapshot | undefined,
   config: string,
   minify: boolean,
   link: string | undefined,
 ) {
   // 2. Files the runtime reads at boot, served by the Deno shim.
   const files: Record<string, string> = {
-    [`${APP_ROOT}/_fresh/snapshot.json`]: JSON.stringify(snapshot),
+    ...(snapshot
+      ? { [`${APP_ROOT}/_fresh/snapshot.json`]: JSON.stringify(snapshot) }
+      : {}),
     [`${APP_ROOT}/deno.json`]: JSON.stringify(siteConfig),
     // Fresh walks the static dir; Workers Static Assets serves it instead.
     [`${APP_ROOT}/static/`]: "",
@@ -387,14 +478,16 @@ async function buildServer(
   // `run_worker_first` path goes through the site's middleware and is then
   // served by Fresh (see createWorker): shim path -> [URL path, size]. Static
   // files map to <root>/static, island bundles to <root>/_fresh (the snapshot).
-  const islandsPrefix = `/_frsh/js/${snapshot.build_id}/`;
+  const islandsPrefix = snapshot
+    ? `/_frsh/js/${snapshot.build_id}/`
+    : undefined;
   const lazyFiles: Record<string, [string, number]> = {};
   for await (const entry of walk(ASSETS, { includeDirs: false })) {
     const urlPath = `/${relative(ASSETS, entry.path).replaceAll("\\", "/")}`;
     if (["/_headers", "/_redirects", "/.assetsignore"].includes(urlPath)) {
       continue;
     }
-    const shimPath = urlPath.startsWith(islandsPrefix)
+    const shimPath = islandsPrefix && urlPath.startsWith(islandsPrefix)
       ? `${APP_ROOT}/_fresh/${urlPath.slice(islandsPrefix.length)}`
       : `${APP_ROOT}/static${urlPath}`;
     lazyFiles[shimPath] = [urlPath, (await Deno.stat(entry.path)).size];
@@ -425,41 +518,28 @@ async function buildServer(
     }
   }
   const registry = siteModuleRegistry(offered);
+  if (!snapshot) {
+    await Deno.writeTextFile(
+      join(SRC, "registry.ts"),
+      `${registry.imports}\n\n${registry.register}\n`,
+    );
+    // `Deco.init` without a `manifest` imports the site's manifest.gen.ts by
+    // its path. Offered to every such site: reading main.ts can't tell whether
+    // it passes one (it may import only the type).
+    await Deno.writeTextFile(
+      join(SRC, "manifest.ts"),
+      await exists(join(ROOT, "manifest.gen.ts"))
+        ? `import * as manifest from ${
+          JSON.stringify(site("manifest.gen.ts"))
+        };\n\n(globalThis as any)[Symbol.for(${
+          JSON.stringify(SITE_MODULES_KEY)
+        })]["/manifest.gen.ts"] = manifest;\n`
+        : "export {};\n",
+    );
+  }
   await Deno.writeTextFile(
     join(SRC, "app.ts"),
-    `import { createHandler } from "$fresh/server.ts";
-import { Context } from "@deco/deco";
-import { freshForWorkerd } from "@deco/deco/workerd";
-import * as DispatchAsyncRender from "deco/runtime/fresh/islands/DispatchAsyncRender.tsx";
-import manifest from "${site("fresh.gen.ts")}";
-import config from "${site("fresh.config.ts")}";
-${registry.imports}
-
-${registry.register}
-
-export async function createApp() {
-  const app = freshForWorkerd(manifest, config, {
-    pluginIslands: { "DispatchAsyncRender.tsx": DispatchAsyncRender },
-    root: "${APP_ROOT}",
-  });
-  const handler = await createHandler(app.manifest, app.config);
-  // Finish deco's boot (decofile, app install) in the request that started
-  // it: workerd cancels a request's pending I/O when the request ends, so a
-  // first request answered early (a middleware 403, a static file) would
-  // leave the boot hanging for every later request. The deco Fresh plugin
-  // starts Deco.init on import; it sets the runtime once it has the context.
-  const deadline = Date.now() + 30_000;
-  while (!Context.active().runtime) {
-    if (Date.now() > deadline) {
-      // A boot failure: createWorker retries it on the next request.
-      throw new Error("deco did not initialize within 30s");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  await Context.active().runtime;
-  return handler;
-}
-`,
+    snapshot ? freshApp(site, registry) : serveApp(site),
   );
   await Deno.writeTextFile(
     join(SRC, "index.ts"),
