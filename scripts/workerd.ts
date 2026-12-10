@@ -30,6 +30,7 @@ import {
   resolvedTargets,
   rewriteModuleUrls,
   SITE_MODULE_DIRS,
+  SITE_MODULES_KEY,
   siteModuleRegistry,
 } from "./workerd_rewrite.ts";
 
@@ -388,11 +389,13 @@ export async function createApp() {
  * finishes the boot in the request that started it.
  *
  * `main.ts` runs as it is imported and may already ask for a site module, so
- * the registry is a module of its own, evaluated first.
+ * the registry is a module of its own, evaluated first. So may the modules of
+ * the site manifest: it is registered by a second one (`manifest.ts`).
  */
 const serveApp = (site: Site) =>
   `import { servedHandler } from "@deco/deco/workerd";
 import "./registry.ts";
+import "./manifest.ts";
 import "${site("main.ts")}";
 
 export function createApp() {
@@ -514,17 +517,24 @@ async function buildServer(
       }
     }
   }
-  // `Deco.init` without a `manifest` imports the site's manifest.gen.ts by its
-  // path. Offered to every such site: reading main.ts can't tell whether it
-  // passes one (it may import only the type).
-  if (!snapshot && await exists(join(ROOT, "manifest.gen.ts"))) {
-    offered["/manifest.gen.ts"] = site("manifest.gen.ts");
-  }
   const registry = siteModuleRegistry(offered);
   if (!snapshot) {
     await Deno.writeTextFile(
       join(SRC, "registry.ts"),
       `${registry.imports}\n\n${registry.register}\n`,
+    );
+    // `Deco.init` without a `manifest` imports the site's manifest.gen.ts by
+    // its path. Offered to every such site: reading main.ts can't tell whether
+    // it passes one (it may import only the type).
+    await Deno.writeTextFile(
+      join(SRC, "manifest.ts"),
+      await exists(join(ROOT, "manifest.gen.ts"))
+        ? `import * as manifest from ${
+          JSON.stringify(site("manifest.gen.ts"))
+        };\n\n(globalThis as any)[Symbol.for(${
+          JSON.stringify(SITE_MODULES_KEY)
+        })]["/manifest.gen.ts"] = manifest;\n`
+        : "export {};\n",
     );
   }
   await Deno.writeTextFile(
