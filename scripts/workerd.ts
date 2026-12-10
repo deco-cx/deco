@@ -283,7 +283,8 @@ async function build() {
     join(ASSETS, "_headers"),
     await mergeHeaders([
       join(ROOT, "static", "_headers"),
-      join(FRESH, "static", "_headers"),
+      // Without Fresh, _fresh/ can only be a leftover.
+      ...fresh ? [join(FRESH, "static", "_headers")] : [],
     ], fresh),
   );
 
@@ -514,14 +515,9 @@ async function buildServer(
     }
   }
   // `Deco.init` without a `manifest` imports the site's manifest.gen.ts by its
-  // path. Only when main.ts doesn't import it: evaluating it here comes before
-  // main.ts's own first imports.
-  if (
-    !snapshot && await exists(join(ROOT, "manifest.gen.ts")) &&
-    !/["']\.\/manifest\.gen\.ts["']/.test(
-      await Deno.readTextFile(join(ROOT, "main.ts")),
-    )
-  ) {
+  // path. Offered to every such site: reading main.ts can't tell whether it
+  // passes one (it may import only the type).
+  if (!snapshot && await exists(join(ROOT, "manifest.gen.ts"))) {
     offered["/manifest.gen.ts"] = site("manifest.gen.ts");
   }
   const registry = siteModuleRegistry(offered);

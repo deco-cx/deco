@@ -63,6 +63,12 @@ Deno.test("Deno.serve finishes when its signal aborts", async () => {
   controller.abort();
   await server.finished;
   assertEquals(servedHandler(), second); // only its own handler is dropped
+  const again = shim.serve(second);
+  await shim.serve(second).shutdown();
+  assertEquals(servedHandler(), undefined);
+  shim.serve(second);
+  await again.shutdown(); // same handler, not the current server
+  assertEquals(servedHandler(), second);
   await shim.serve({ signal: AbortSignal.abort() }, first).finished;
   assertEquals(servedHandler(), undefined);
 });

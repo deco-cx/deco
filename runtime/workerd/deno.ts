@@ -283,7 +283,7 @@ const SERVED = Symbol.for("deco.workerd.servedHandler");
 
 /** The handler the site last gave `Deno.serve`, if any. */
 export function servedHandler(): ServeHandler | undefined {
-  return (globalThis as any)[SERVED];
+  return (globalThis as any)[SERVED]?.handler;
 }
 
 /**
@@ -303,11 +303,15 @@ const serve = (...args: unknown[]) => {
   if (typeof handler !== "function") {
     throw new TypeError("Deno.serve: no handler");
   }
-  (globalThis as any)[SERVED] = handler;
+  // An object per call: two servers may share one handler.
+  const served = { handler };
+  (globalThis as any)[SERVED] = served;
   let finish!: () => void;
   const finished = new Promise<void>((resolve) => finish = resolve);
   const shutdown = () => {
-    if (servedHandler() === handler) (globalThis as any)[SERVED] = undefined;
+    if ((globalThis as any)[SERVED] === served) {
+      (globalThis as any)[SERVED] = undefined;
+    }
     finish();
     return finished;
   };
