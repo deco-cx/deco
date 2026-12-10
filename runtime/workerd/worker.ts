@@ -13,6 +13,7 @@ import {
 } from "./kvDecofile.ts";
 import { installDenoFetch, sendAsIs } from "./encoding.ts";
 import { listFromEnv, servePage } from "./pageCache.ts";
+import { createFlusher, installWorkerTelemetry } from "./telemetry.ts";
 
 /** Fresh's request handler, as returned by `createHandler`. */
 export type FreshHandler = (
@@ -115,7 +116,8 @@ export const SCHEMAS_FILE = "/app/.deco/schemas.gen.json";
  * - makes loader cache writes part of the request's `waitUntil`;
  * - handles Content-Encoding as Deno does (`encoding.ts`);
  * - caches the pages deco marks public (`pageCache.ts`), as the CDN does on
- *   Deno: a Worker route runs before Cloudflare's own cache.
+ *   Deno: a Worker route runs before Cloudflare's own cache;
+ * - sends telemetry after the response (`telemetry.ts`).
  */
 interface AssetsBinding {
   fetch(req: Request): Promise<Response>;
@@ -162,7 +164,9 @@ export function createWorker(
   const app = sharedBoot<FreshHandler>();
   const buildId = snapshotBuildId(files);
   let kvDecofile: KVDecofileProvider | undefined;
-  return {
+  // Before the boot: the site bundle looks for it while it is evaluated.
+  const flushTelemetry = createFlusher(installWorkerTelemetry());
+  const worker: Worker = {
     async fetch(
       req: Request,
       env: Record<string, unknown>,
@@ -232,6 +236,21 @@ export function createWorker(
             listFromEnv(env.DECO_PAGE_CACHE_BYPASS_COOKIES),
         }),
       );
+    },
+  };
+  return {
+    async fetch(req, env, ctx) {
+      const flush = () => flushTelemetry(ctx);
+      // Work left for after the response (a stale page rendered again) logs when
+      // the flush below has already run: flush again when it settles.
+      const flushing: ExecutionContextLike = {
+        waitUntil: (promise) => ctx.waitUntil(promise.finally(flush)),
+      };
+      try {
+        return await worker.fetch(req, env, flushing);
+      } finally {
+        flush();
+      }
     },
   };
 }
