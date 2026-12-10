@@ -50,8 +50,12 @@ const ISLANDS_HEADERS = `/_frsh/js/*
 /** Workers Static Assets limit on `_headers` rules. */
 const MAX_HEADER_RULES = 100;
 
-/** The site's `_headers` files (if any) followed by the islands rule. */
-const mergeHeaders = async (sources: string[]): Promise<string> => {
+/** The site's `_headers` files (if any), followed by the islands rule when the
+ *  site has islands (Fresh). */
+const mergeHeaders = async (
+  sources: string[],
+  islands: boolean,
+): Promise<string> => {
   const parts: string[] = [];
   for (const source of sources) {
     if (await exists(source)) {
@@ -63,14 +67,17 @@ const mergeHeaders = async (sources: string[]): Promise<string> => {
     parts.join("\n").split("\n").filter((line) =>
       line.trim() !== "" && !/^\s/.test(line) && !line.startsWith("#")
     ).length;
-  if (rules + 1 > MAX_HEADER_RULES) {
+  if (rules + (islands ? 1 : 0) > MAX_HEADER_RULES) {
     fail(
-      `static/_headers has ${rules} rules; adding the islands cache rule ` +
-        `would exceed the ${MAX_HEADER_RULES}-rule limit of Workers Static ` +
+      `static/_headers has ${rules} rules` +
+        (islands
+          ? "; adding the islands cache rule would exceed "
+          : ", over ") +
+        `the ${MAX_HEADER_RULES}-rule limit of Workers Static ` +
         "Assets. Merge some rules (e.g. into a wildcard).",
     );
   }
-  return [...parts, ISLANDS_HEADERS].join("\n\n");
+  return [...parts, ...islands ? [ISLANDS_HEADERS] : []].join("\n\n");
 };
 /** Deno.cwd() inside the Worker. */
 const APP_ROOT = "/app";
@@ -277,7 +284,7 @@ async function build() {
     await mergeHeaders([
       join(ROOT, "static", "_headers"),
       join(FRESH, "static", "_headers"),
-    ]),
+    ], fresh),
   );
 
   // A copy of the site config for the deno subprocesses (schemas, bundles),
@@ -378,13 +385,14 @@ export async function createApp() {
  * Deno shim records the handler instead of listening (`servedHandler`).
  * `main.ts` awaits deco's boot before it calls `Deno.serve`, so importing it
  * finishes the boot in the request that started it.
+ *
+ * `main.ts` runs as it is imported and may already ask for a site module, so
+ * the registry is a module of its own, evaluated first.
  */
-const serveApp = (site: Site, registry: Registry) =>
+const serveApp = (site: Site) =>
   `import { servedHandler } from "@deco/deco/workerd";
-${registry.imports}
+import "./registry.ts";
 import "${site("main.ts")}";
-
-${registry.register}
 
 export function createApp() {
   const handler = servedHandler();
@@ -505,10 +513,27 @@ async function buildServer(
       }
     }
   }
+  // `Deco.init` without a `manifest` imports the site's manifest.gen.ts by its
+  // path. Only when main.ts doesn't import it: evaluating it here comes before
+  // main.ts's own first imports.
+  if (
+    !snapshot && await exists(join(ROOT, "manifest.gen.ts")) &&
+    !/["']\.\/manifest\.gen\.ts["']/.test(
+      await Deno.readTextFile(join(ROOT, "main.ts")),
+    )
+  ) {
+    offered["/manifest.gen.ts"] = site("manifest.gen.ts");
+  }
   const registry = siteModuleRegistry(offered);
+  if (!snapshot) {
+    await Deno.writeTextFile(
+      join(SRC, "registry.ts"),
+      `${registry.imports}\n\n${registry.register}\n`,
+    );
+  }
   await Deno.writeTextFile(
     join(SRC, "app.ts"),
-    snapshot ? freshApp(site, registry) : serveApp(site, registry),
+    snapshot ? freshApp(site, registry) : serveApp(site),
   );
   await Deno.writeTextFile(
     join(SRC, "index.ts"),

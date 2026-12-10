@@ -7,9 +7,8 @@ and runs on workerd with `nodejs_compat`.
 A site without Fresh (no `fresh.gen.ts`) whose `main.ts` serves deco with
 `Deno.serve` (the HTMX template: `Deco.init` with the HTMX bindings) builds the
 same way, minus the Fresh snapshot: the Worker app imports `main.ts`, and the
-handler it gives `Deno.serve` answers the Worker's requests. Its `deno task
-build` (tailwind) is still needed before `worker:build` when it generates
-`static/` files.
+handler it gives `Deno.serve` answers the Worker's requests. `Deco.init` without
+a `manifest` finds the site's `manifest.gen.ts` in the bundle.
 
 ## Opt in from a site
 
@@ -26,7 +25,8 @@ Deno deploy.
 
 ```sh
 deno eval 'import "@deco/deco/scripts/workerd"' -- init  # writes wrangler.jsonc
-deno task build          # Fresh snapshot in _fresh/
+deno task build          # Fresh: the snapshot in _fresh/. Without Fresh: only
+                         # when it generates static/ files (tailwind)
 deno task worker:build   # dist/worker (needs Deno >= 2.4 for `deno bundle`)
 deno task worker:dev     # wrangler dev
 npx wrangler deploy

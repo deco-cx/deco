@@ -48,6 +48,21 @@ Deno.test("Deno.serve records the handler instead of listening", async () => {
     const server = shim.serve(...args);
     assertEquals(servedHandler(), handler);
     await server.shutdown();
+    await server.finished;
+    assertEquals(servedHandler(), undefined);
   }
   assertThrows(() => shim.serve({ port: 8000 }), TypeError);
+});
+
+Deno.test("Deno.serve finishes when its signal aborts", async () => {
+  const shim = shimmedDeno();
+  const first = () => new Response("1"), second = () => new Response("2");
+  const controller = new AbortController();
+  const server = shim.serve({ signal: controller.signal }, first);
+  shim.serve(second);
+  controller.abort();
+  await server.finished;
+  assertEquals(servedHandler(), second); // only its own handler is dropped
+  await shim.serve({ signal: AbortSignal.abort() }, first).finished;
+  assertEquals(servedHandler(), undefined);
 });

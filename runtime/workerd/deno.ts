@@ -289,7 +289,9 @@ export function servedHandler(): ServeHandler | undefined {
 /**
  * `Deno.serve` on workerd: there is no socket to listen on, so it records the
  * handler (`Deno.serve(handler)`, `Deno.serve({ handler })` or
- * `Deno.serve(options, handler)`) and returns a server that never finishes.
+ * `Deno.serve(options, handler)`). The returned server finishes on `shutdown()`
+ * or when `options.signal` aborts, which also drops the handler; a Worker that
+ * already booted keeps answering with it.
  */
 const serve = (...args: unknown[]) => {
   const [first, second] = args as [any, any];
@@ -302,12 +304,23 @@ const serve = (...args: unknown[]) => {
     throw new TypeError("Deno.serve: no handler");
   }
   (globalThis as any)[SERVED] = handler;
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => finish = resolve);
+  const shutdown = () => {
+    if (servedHandler() === handler) (globalThis as any)[SERVED] = undefined;
+    finish();
+    return finished;
+  };
+  const signal: AbortSignal | undefined = first?.signal;
+  if (signal?.aborted) shutdown();
+  else signal?.addEventListener("abort", shutdown, { once: true });
   return {
-    finished: new Promise<void>(() => {}),
+    finished,
     addr: { transport: "tcp", hostname: "0.0.0.0", port: 0 },
     ref() {},
     unref() {},
-    shutdown: () => Promise.resolve(),
+    shutdown,
+    [Symbol.asyncDispose]: shutdown,
   };
 };
 
