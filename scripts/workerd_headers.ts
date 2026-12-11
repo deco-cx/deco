@@ -63,7 +63,7 @@ export const countRules = (headers: string): number =>
  * already merged), or "" when they must not be added:
  *
  * - `value` (env `DECO_STATIC_CACHE_CONTROL`) is `off`, `none` or `false`;
- * - the site's `_headers` already mentions `Cache-Control` (the site decides;
+ * - the site's `_headers` already sets a `Cache-Control:` header (the site decides;
  *   Workers would otherwise join both values);
  * - the rules would not fit in `MAX_HEADER_RULES` (`reserved` is the number of
  *   rules the caller adds afterwards).
