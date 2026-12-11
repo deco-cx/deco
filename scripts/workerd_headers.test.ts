@@ -1,7 +1,9 @@
 import { assert, assertEquals } from "@std/assert";
 import {
   countRules,
+  DEFAULT_IMAGE_CACHE_CONTROL,
   DEFAULT_STATIC_CACHE_CONTROL,
+  IMAGE_CACHE_EXTENSIONS,
   MAX_HEADER_RULES,
   STATIC_CACHE_EXTENSIONS,
   staticCacheRules,
@@ -9,7 +11,17 @@ import {
 
 Deno.test("staticCacheRules: one rule per asset type, default value", () => {
   const out = staticCacheRules("");
-  assertEquals(countRules(out), STATIC_CACHE_EXTENSIONS.length);
+  assertEquals(
+    countRules(out),
+    STATIC_CACHE_EXTENSIONS.length + IMAGE_CACHE_EXTENSIONS.length,
+  );
+  // images get the shorter TTL (often replaced in place under the same name)
+  assert(
+    out.includes("/*.png\n  Cache-Control: " + DEFAULT_IMAGE_CACHE_CONTROL),
+  );
+  assert(
+    out.includes("/*.svg\n  Cache-Control: " + DEFAULT_IMAGE_CACHE_CONTROL),
+  );
   assert(
     out.includes("/*.woff2\n  Cache-Control: " + DEFAULT_STATIC_CACHE_CONTROL),
   );
@@ -30,7 +42,7 @@ Deno.test("staticCacheRules: custom value", () => {
 });
 
 Deno.test("staticCacheRules: off / empty disables", () => {
-  for (const v of ["off", "none", "false", "", "  "]) {
+  for (const v of ["off", "none", "false", "OFF", "False", "", "  "]) {
     assertEquals(staticCacheRules("", v), "");
   }
 });
@@ -53,4 +65,9 @@ Deno.test("staticCacheRules: skipped when over the rule limit", () => {
     (_, i) => `/p${i}\n  X-A: 1\n`,
   ).join("\n");
   assertEquals(staticCacheRules(site, undefined, 1), "");
+});
+
+Deno.test("staticCacheRules: a header merely named like cache-control does not count", () => {
+  const site = "# no Cache-Control here\n/*\n  X-Cache-Control-Foo: 1\n";
+  assert(staticCacheRules(site).length > 0);
 });

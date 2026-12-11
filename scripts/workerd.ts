@@ -29,7 +29,6 @@ import { join, relative, resolve, SEPARATOR, toFileUrl } from "@std/path";
 import { SCHEMAS_FILE } from "../runtime/workerd/worker.ts";
 import {
   countRules,
-  DEFAULT_STATIC_CACHE_CONTROL,
   MAX_HEADER_RULES,
   staticCacheRules,
 } from "./workerd_headers.ts";
@@ -75,13 +74,14 @@ const mergeHeaders = async (sources: string[]): Promise<string> => {
         "Assets. Merge some rules (e.g. into a wildcard).",
     );
   }
-  // Default browser cache for plain static files (fonts, icons, svgs...), before
+  // Default browser cache for plain static files (fonts and icons 1 day, images
+  // 1 hour, both with stale-while-revalidate), before
   // the islands rule so that one still wins on /_frsh/js/*. Override with
   // DECO_STATIC_CACHE_CONTROL at build time ("off" disables), or set your own
   // Cache-Control in static/_headers.
   const staticRules = staticCacheRules(
     site,
-    Deno.env.get("DECO_STATIC_CACHE_CONTROL") ?? DEFAULT_STATIC_CACHE_CONTROL,
+    Deno.env.get("DECO_STATIC_CACHE_CONTROL"),
     1,
   );
   return [

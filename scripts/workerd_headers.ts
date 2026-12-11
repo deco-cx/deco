@@ -11,9 +11,17 @@
  * cache-busted URLs get the same value instead of `immutable`.
  */
 
-/** Default `Cache-Control` for plain static files. */
+/** Default `Cache-Control` for fonts, icons and the web manifest. */
 export const DEFAULT_STATIC_CACHE_CONTROL =
   "public, max-age=86400, stale-while-revalidate=604800";
+
+/**
+ * Default `Cache-Control` for svg and raster images: they are often replaced in
+ * place under the same name (OG images, banners, sprites), so they get a short
+ * browser cache. Still enough to stop the revalidation on every page view.
+ */
+export const DEFAULT_IMAGE_CACHE_CONTROL =
+  "public, max-age=3600, stale-while-revalidate=86400";
 
 /**
  * Types that are referenced by plain URL and rarely change. Not css/js/html/
@@ -26,9 +34,13 @@ export const STATIC_CACHE_EXTENSIONS = [
   "ttf",
   "otf",
   "eot",
-  "svg",
   "ico",
   "webmanifest",
+] as const;
+
+/** Image types: `DEFAULT_IMAGE_CACHE_CONTROL` unless the env overrides. */
+export const IMAGE_CACHE_EXTENSIONS = [
+  "svg",
   "png",
   "jpg",
   "jpeg",
@@ -58,22 +70,34 @@ export const countRules = (headers: string): number =>
  */
 export const staticCacheRules = (
   siteHeaders: string,
-  value: string | undefined = DEFAULT_STATIC_CACHE_CONTROL,
+  value?: string,
   reserved = 0,
 ): string => {
-  const cacheControl = value.trim();
+  const override = value?.trim();
   if (
-    cacheControl === "" || ["off", "none", "false"].includes(cacheControl)
+    override !== undefined &&
+    (override === "" ||
+      ["off", "none", "false"].includes(override.toLowerCase()))
   ) {
     return "";
   }
-  if (/cache-control/i.test(siteHeaders)) return "";
-  const rules = STATIC_CACHE_EXTENSIONS.map((ext) =>
-    `/*.${ext}\n  Cache-Control: ${cacheControl}\n`
-  );
+  if (/^\s+cache-control\s*:/im.test(siteHeaders)) return "";
+  const rule = (ext: string, cacheControl: string) =>
+    `/*.${ext}\n  Cache-Control: ${cacheControl}\n`;
+  const rules = [
+    ...STATIC_CACHE_EXTENSIONS.map((ext) =>
+      rule(ext, override ?? DEFAULT_STATIC_CACHE_CONTROL)
+    ),
+    ...IMAGE_CACHE_EXTENSIONS.map((ext) =>
+      rule(ext, override ?? DEFAULT_IMAGE_CACHE_CONTROL)
+    ),
+  ];
   if (
     countRules(siteHeaders) + reserved + rules.length > MAX_HEADER_RULES
   ) {
+    console.warn(
+      `[deco] static cache rules skipped: _headers would exceed ${MAX_HEADER_RULES} rules`,
+    );
     return "";
   }
   return rules.join("\n");
