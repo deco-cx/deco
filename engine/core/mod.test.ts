@@ -12,7 +12,11 @@ import defaults from "../manifest/fresh.ts";
 import { RequestContext } from "../../deco.ts";
 import { HttpError } from "../errors.ts";
 import { payloadForFunc } from "../../utils/invoke.server.ts";
-import { payloadToResolvable } from "../../runtime/features/invoke.ts";
+import {
+  batchInvoke,
+  invoke,
+  payloadToResolvable,
+} from "../../runtime/features/invoke.ts";
 
 Deno.test(".with({ release }) does not inherit stale resolve hints", async () => {
   // Hints are cached by resolveType (block id) and derived from the release's
@@ -131,6 +135,79 @@ Deno.test("external invoke only runs loaders and actions", async () => {
     ),
     { apiKey: "secret" },
   );
+});
+
+Deno.test("external invoke refuses blocks nested in its props", async () => {
+  // The engine resolves invoke props before the invoked loader runs, so a
+  // section named there would run with the caller's props.
+  const ran: string[] = [];
+  const loader = Object.assign((props: unknown) => props, { type: "loaders" });
+  const section = Object.assign(() => {
+    ran.push("section");
+    return {};
+  }, { type: "sections" });
+  const resolvers = {
+    ...defaults,
+    "site/loaders/x.ts": loader,
+    "site/sections/S.tsx": section,
+  } as unknown as ResolverMap;
+  const release = fromJSON({
+    "Saved Loader": { __resolveType: "site/loaders/x.ts" },
+    "Saved Section": { __resolveType: "site/sections/S.tsx" },
+  });
+  const resolver = new ReleaseResolver<BaseContext>({ release, resolvers });
+  const state = { resolve: resolver.resolverFor({}) } as never;
+  const http = (key: string, props: unknown) =>
+    invoke(key as never, props as never, [], state);
+
+  assertEquals(
+    await http("site/loaders/x.ts", {
+      a: { __resolveType: "resolved", data: 1 },
+      b: { __resolveType: "Saved Loader" },
+    }),
+    { a: 1, b: {} },
+  );
+
+  const nested = [
+    { __resolveType: "site/sections/S.tsx" },
+    { __resolveType: "Saved Section" },
+    { __resolveType: ["site/sections/S.tsx"] },
+    { __resolveType: "invoke", block: "site/sections/S.tsx", props: {} },
+    { __resolveType: "preview", block: "site/sections/S.tsx", props: {} },
+    { __resolveType: "resolvables" },
+  ];
+  for (const p of nested) {
+    const label = JSON.stringify(p);
+    const err = await assertRejects(
+      () => http("site/loaders/x.ts", { deep: [{ p }] }),
+      HttpError,
+      undefined,
+      label,
+    );
+    assertEquals(err.status, 404, label);
+    const batchErr = await assertRejects(
+      () =>
+        batchInvoke(
+          { one: { key: "site/loaders/x.ts", props: { p } } } as never,
+          state,
+        ),
+      HttpError,
+      undefined,
+      label,
+    );
+    assertEquals(batchErr.status, 404, label);
+  }
+  assertEquals(ran, []);
+
+  // server-side ctx.invoke is not an HTTP payload: unchanged
+  await resolver.resolve(
+    payloadForFunc({
+      key: "site/loaders/x.ts",
+      props: { p: { __resolveType: "site/sections/S.tsx" } },
+    } as never),
+    {},
+  );
+  assertEquals(ran, ["section"]);
 });
 
 Deno.test("dispose() unsubscribes the resolver from its release", () => {

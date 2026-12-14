@@ -54,6 +54,39 @@ const resolverFor = (
   return undefined;
 };
 
+/**
+ * Engine built-ins an external caller may name inside invoke props: they only
+ * shape the data they are given. The others run a block they take by name
+ * (`invoke`, `preview`) or hand out the decofile (`state`, `resolvables`, ...).
+ */
+const EXTERNALLY_RESOLVABLE_BUILTINS = new Set([
+  "resolved",
+  "selectKeys",
+  "mergeProps",
+]);
+
+/**
+ * Whether an external caller may put `resolveType` in the props of an invoke.
+ * The engine resolves those before the invoked block runs, so the `invoke`
+ * resolver's own check never sees them, and a nested section would run its
+ * loader with the caller's props. Anything but a string is refused: the
+ * engine would still look it up (`["x"]` finds "x").
+ */
+export const isExternallyResolvable = (
+  resolveType: unknown,
+  ctx: Pick<BaseContext, "resolvers" | "resolvables">,
+): boolean => {
+  if (typeof resolveType !== "string") return false;
+  const resolver = resolverFor(resolveType, ctx);
+  if (!resolver) return false;
+  if (resolver.type !== undefined) {
+    return EXTERNALLY_INVOKABLE_TYPES.has(resolver.type);
+  }
+  // A built-in, named directly and not through a saved block.
+  return EXTERNALLY_RESOLVABLE_BUILTINS.has(resolveType) &&
+    resolver === ctx.resolvers[resolveType];
+};
+
 function createDeferred<T, R extends { data: T; deferred?: boolean }>(
   props: R,
   resolveFunc: ResolveFunc,
