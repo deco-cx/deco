@@ -54,23 +54,15 @@ const fromRequest = (req: Request): Options => {
   // Before parsing anything: only what useSection built and signed resolves
   // (see renderSignature.ts for why).
   const signer = renderSigner();
-  if (signer.mode !== "off") {
-    const check = signer.verify(
-      { props, resolveChain, pathTemplate },
-      params.get(RENDER_SIGNATURE_PARAM),
-    );
-    if (!check.ok) {
-      if (signer.mode === "enforce") {
-        throw forbidden({ code: "403", message: "Invalid render signature" });
-      }
-      // A per-process key fails across pods; only a missing signature means
-      // something there.
-      if (signer.stableKey || check.reason === "missing") {
-        logger.warn(`/deco/render signature ${check.reason}`, {
-          pathTemplate,
-        });
-      }
+  const check = signer.verify(
+    { props, resolveChain, pathTemplate },
+    params.get(RENDER_SIGNATURE_PARAM),
+  );
+  if (!check.ok) {
+    if (signer.mode === "enforce") {
+      throw forbidden({ code: "403", message: "Invalid render signature" });
     }
+    logger.warn(`/deco/render signature ${check.reason}`, { pathTemplate });
   }
 
   const parsedProps = JSON.parse(props);

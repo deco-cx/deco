@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertNotEquals } from "@std/assert";
+import { assertEquals, assertNotEquals } from "@std/assert";
 import { createRenderSigner } from "./renderSignature.ts";
 
 const input = {
@@ -65,19 +65,42 @@ Deno.test("render signature", async (t) => {
 });
 
 Deno.test("render signature mode", () => {
-  assertEquals(createRenderSigner({ secret: "k" }).mode, "enforce");
-  assert(createRenderSigner({ secret: "k" }).stableKey);
-  // A per-process key breaks across pods, so it only reports by default.
-  assertEquals(createRenderSigner().mode, "report");
-  assert(!createRenderSigner().stableKey);
+  // Enforcing is opt-in: pages cached before the upgrade carry no signature.
+  assertEquals(createRenderSigner({ secret: "k" }).mode, "report");
   assertEquals(
-    createRenderSigner({ secret: "k", mode: "report" }).mode,
-    "report",
+    createRenderSigner({ secret: "k", mode: "enforce" }).mode,
+    "enforce",
   );
   assertEquals(createRenderSigner({ secret: "k", mode: "off" }).mode, "off");
-  assertEquals(createRenderSigner({ mode: "enforce" }).mode, "enforce");
   assertEquals(
     createRenderSigner({ secret: "k", mode: "bogus" }).mode,
-    "enforce",
+    "report",
+  );
+});
+
+Deno.test("no key, no signature", () => {
+  // A per-process key would differ across pods and split the CDN cache.
+  for (
+    const signer of [
+      createRenderSigner(),
+      createRenderSigner({ mode: "enforce" }),
+    ]
+  ) {
+    assertEquals(signer.mode, "off");
+    assertEquals(signer.sign(input), undefined);
+    assertEquals(signer.verify(input, null), { ok: true });
+  }
+});
+
+Deno.test("mode off signs nothing", () => {
+  const signer = createRenderSigner({ secret: "k", mode: "off" });
+  assertEquals(signer.sign(input), undefined);
+  assertEquals(signer.verify(input, null), { ok: true });
+});
+
+Deno.test("the same key signs the same URL in every process", () => {
+  assertEquals(
+    createRenderSigner({ secret: "k" }).sign(input),
+    createRenderSigner({ secret: "k" }).sign(input),
   );
 });

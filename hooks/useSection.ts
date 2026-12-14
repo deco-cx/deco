@@ -166,18 +166,17 @@ export const useSection = <P>(
   }
 
   // `/deco/render` only resolves what the server signed (renderSignature.ts).
+  // No signature when they are off (no DECO_CRYPTO_KEY): the URL stays as is.
   const { deco } = ctx.context.state as {
-    deco?: { signRender?(input: RenderSignatureInput): string };
+    deco?: { signRender?(input: RenderSignatureInput): string | undefined };
   };
-  if (deco?.signRender) {
-    params.set(
-      RENDER_SIGNATURE_PARAM,
-      deco.signRender({
-        props: params.get("props")!,
-        resolveChain: params.get("resolveChain"),
-        pathTemplate: params.get("pathTemplate")!,
-      }),
-    );
+  const signature = deco?.signRender?.({
+    props: params.get("props")!,
+    resolveChain: params.get("resolveChain"),
+    pathTemplate: params.get("pathTemplate")!,
+  });
+  if (signature) {
+    params.set(RENDER_SIGNATURE_PARAM, signature);
   }
 
   if (draftPointer) {

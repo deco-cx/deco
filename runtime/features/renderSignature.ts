@@ -22,15 +22,16 @@ export {
  * `__cb` are left free, as clients and caches rewrite them.
  *
  * Key: derived from the site's `DECO_CRYPTO_KEY` (never used as is). Without
- * it, the key is random per process, which does not survive across pods, so
- * the default mode drops to `report`.
+ * it there is no signing at all: a per-process key differs across pods and
+ * restarts, so it could not verify anything and would only split the CDN cache
+ * of every lazy-section URL.
  *
- * Mode (`DECO_RENDER_SIGNATURE`):
- * - `enforce`: unsigned or tampered requests get a 403. Default with a stable key.
- * - `report`: they are logged and still rendered. Default without a stable key,
- *   and the setting to roll out with while CDN-cached pages still carry
- *   unsigned URLs.
- * - `off`: no check.
+ * Mode (`DECO_RENDER_SIGNATURE`), with a key:
+ * - `report` (default): unsigned or tampered requests are logged and still
+ *   rendered. Pages the CDN cached before the upgrade carry unsigned URLs, so
+ *   this is what a site rolls out with.
+ * - `enforce`: they get a 403. Opt in once the `report` warnings are gone.
+ * - `off`: no signing and no check.
  */
 
 export type RenderSignatureMode = "enforce" | "report" | "off";
@@ -40,13 +41,13 @@ export type RenderSignatureCheck =
   | { ok: false; reason: "missing" | "invalid" };
 
 export interface RenderSigner {
+  /** `off` whenever there is no key. */
   readonly mode: RenderSignatureMode;
-  /** Whether the key is shared across processes (comes from the environment). */
-  readonly stableKey: boolean;
-  sign(input: RenderSignatureInput): string;
+  /** `undefined` when the mode is `off`: the URL then carries no signature. */
+  sign(input: RenderSignatureInput): string | undefined;
   verify(
     input: RenderSignatureInput,
-    signature: string | null,
+    signature: string | null | undefined,
   ): RenderSignatureCheck;
 }
 
@@ -68,26 +69,25 @@ const canonical = (
 export const createRenderSigner = (
   { secret, mode }: { secret?: string; mode?: string } = {},
 ): RenderSigner => {
-  const stableKey = typeof secret === "string" && secret.length > 0;
-  const key = stableKey
+  const key = secret
     ? createHmac("sha256", secret).update(KEY_INFO).digest()
-    : crypto.getRandomValues(new Uint8Array(32));
-  const resolvedMode: RenderSignatureMode = mode && MODES.has(mode)
+    : undefined;
+  const resolvedMode: RenderSignatureMode = !key
+    ? "off"
+    : mode && MODES.has(mode)
     ? mode as RenderSignatureMode
-    : stableKey
-    ? "enforce"
     : "report";
 
-  const sign = (input: RenderSignatureInput) =>
-    createHmac("sha256", key).update(canonical(input)).digest("base64url");
+  const hmac = (input: RenderSignatureInput) =>
+    createHmac("sha256", key!).update(canonical(input)).digest("base64url");
 
   return {
     mode: resolvedMode,
-    stableKey,
-    sign,
+    sign: (input) => resolvedMode === "off" ? undefined : hmac(input),
     verify: (input, signature) => {
+      if (resolvedMode === "off") return { ok: true };
       if (!signature) return { ok: false, reason: "missing" };
-      const expected = new TextEncoder().encode(sign(input));
+      const expected = new TextEncoder().encode(hmac(input));
       const actual = new TextEncoder().encode(signature);
       if (
         expected.length !== actual.length || !timingSafeEqual(expected, actual)
@@ -104,13 +104,11 @@ let signer: RenderSigner | undefined;
 /** The process-wide signer, configured from the environment on first use. */
 export const renderSigner = (): RenderSigner => {
   if (signer) return signer;
-  signer = createRenderSigner({
-    secret: Deno.env.get(CRYPTO_KEY_ENV),
-    mode: Deno.env.get(MODE_ENV),
-  });
-  if (!signer.stableKey && signer.mode !== "off") {
+  const mode = Deno.env.get(MODE_ENV);
+  signer = createRenderSigner({ secret: Deno.env.get(CRYPTO_KEY_ENV), mode });
+  if (signer.mode === "off" && mode && mode !== "off") {
     logger.warn(
-      `/deco/render signatures use a per-process key (set ${CRYPTO_KEY_ENV}); mode: ${signer.mode}`,
+      `${MODE_ENV}=${mode} needs ${CRYPTO_KEY_ENV}; /deco/render signatures are off`,
     );
   }
   return signer;

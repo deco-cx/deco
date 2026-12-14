@@ -173,8 +173,11 @@ export class Deco<TAppManifest extends AppManifest = AppManifest> {
     );
   }
 
-  /** Signs a `/deco/render` URL built by `useSection` (see renderSignature.ts). */
-  signRender(input: RenderSignatureInput): string {
+  /**
+   * Signs a `/deco/render` URL built by `useSection` (see renderSignature.ts).
+   * `undefined` when signatures are off: the URL then carries none.
+   */
+  signRender(input: RenderSignatureInput): string | undefined {
     return renderSigner().sign(input);
   }
 

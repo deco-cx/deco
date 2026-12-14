@@ -16,12 +16,13 @@ const bindings: Framework = {
     return (
       <div style={isDeploy && !debugEnabled ? "display: none" : undefined}>
         {
-          /* Not in production: an error message can carry request input
-            or server details. */
+          /* Never in production, debug or not: `?__d` turns debug on for any
+            visitor, and an error message can carry request input or server
+            details. The logs have it. */
         }
         <p>
           Error happened rendering {name}
-          {isDeploy && !debugEnabled ? null : `: ${error.message}`}
+          {isDeploy ? null : `: ${error.message}`}
         </p>
         <button
           hx-get={useSection()}
