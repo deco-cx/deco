@@ -1,5 +1,9 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import type { DecofileProvider } from "../../engine/decofile/provider.ts";
+import { waitUntil } from "./context.ts";
+import { installWorkerTelemetry } from "./telemetry.ts";
 import {
+  createWorker,
   pageCacheVersion,
   sharedBoot,
   SNAPSHOT_FILE,
@@ -123,8 +127,103 @@ Deno.test("pageCacheVersion: falls back to the deploy id alone", () => {
   );
 });
 
+Deno.test("pageCacheVersion: fast deploy adds the KV decofile revision", () => {
+  const env = { BUILD_HASH: "f69f275" };
+  assertEquals(
+    pageCacheVersion(env, "564a0f", "1y2qi0x"),
+    "f69f275:564a0f:1y2qi0x",
+  );
+  assertEquals(pageCacheVersion(env, undefined, "1y2qi0x"), "f69f275:1y2qi0x");
+  // Content alone never turns the cache on.
+  assertEquals(pageCacheVersion({}, "564a0f", "1y2qi0x"), "");
+});
+
 Deno.test("pageCacheVersion: no deploy id keeps the page cache off", () => {
   assertEquals(pageCacheVersion({}, undefined), "");
   // A snapshot alone doesn't enable it (servePage bypasses "no-version").
   assertEquals(pageCacheVersion({}, "564a0f"), "");
+});
+
+Deno.test("createWorker: one KV decofile provider per boot attempt (a retry never reuses a cancelled one)", async () => {
+  const WRAP = Symbol.for("deco.wrapDecofileProvider");
+  const g = globalThis as unknown as Record<symbol, unknown> & {
+    fetch: typeof fetch;
+  };
+  const originalFetch = g.fetch;
+  const embedded: DecofileProvider = {
+    state: () => Promise.resolve({}),
+    revision: () => Promise.resolve("embedded"),
+    onChange: () => ({ [Symbol.dispose]: () => {} }),
+  };
+  const providers: Array<[unknown, unknown]> = [];
+  let attempts = 0;
+  const worker = createWorker({
+    files: {},
+    pageCache: false,
+    boot: () => {
+      // deco may ask getProvider more than once in one boot.
+      const wrap = g[WRAP] as (p: DecofileProvider) => DecofileProvider;
+      providers.push([wrap(embedded), wrap(embedded)]);
+      return attempts++ === 0
+        ? Promise.reject(CROSS_REQUEST)
+        : Promise.resolve(() => Promise.resolve(new Response("ok")));
+    },
+  });
+  const env = {
+    DECO_FAST_DEPLOY: "1",
+    DECO_KV: { get: () => Promise.resolve(null) },
+    BUILD_HASH: "abc",
+  };
+  try {
+    await assertRejects(() =>
+      worker.fetch(new Request("https://site.test/"), env, ctx())
+    );
+    const res = await worker.fetch(
+      new Request("https://site.test/"),
+      env,
+      ctx(),
+    );
+    assertEquals(await res.text(), "ok");
+    assertEquals(providers.length, 2);
+    assert(providers[0][0] === providers[0][1], "one per attempt");
+    assert(providers[1][0] === providers[1][1], "one per attempt");
+    assert(providers[0][0] !== providers[1][0], "a retry gets a fresh one");
+  } finally {
+    delete g[WRAP];
+    g.fetch = originalFetch;
+  }
+});
+
+Deno.test("createWorker: telemetry of work left for after the response is sent too", async () => {
+  const { signals } = installWorkerTelemetry();
+  let buffered = 0, sent = 0;
+  signals.set("test", {
+    intervalMs: 0,
+    pending: () => buffered > 0,
+    flush: () => (sent += buffered, buffered = 0, Promise.resolve()),
+  });
+  const background = deferred<void>();
+  const worker = createWorker({
+    files: {},
+    pageCache: false,
+    boot: () =>
+      Promise.resolve(() => {
+        waitUntil(background.promise.then(() => void buffered++));
+        return Promise.resolve(new Response("ok"));
+      }),
+  });
+  const originalFetch = globalThis.fetch;
+  const request = ctx();
+  try {
+    const res = await worker.fetch(new Request("http://site/"), {}, request);
+    assertEquals(await res.text(), "ok");
+    assertEquals(sent, 0);
+    background.resolve();
+    // Flushing adds its own work to the request while it settles.
+    for (let i = 0; i < request.kept.length; i++) await request.kept[i];
+    assertEquals(sent, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    signals.delete("test");
+  }
 });

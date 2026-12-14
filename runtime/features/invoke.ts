@@ -1,11 +1,8 @@
 // deno-lint-ignore-file no-explicit-any
 import { context } from "../../deco.ts";
-import type { Resolvable } from "../../engine/core/resolver.ts";
-import { forbidden, HttpError } from "../../engine/errors.ts";
-import {
-  blockTypeOf,
-  isInvocableBlockType,
-} from "../../engine/manifest/defaults.ts";
+import type { BaseContext, Resolvable } from "../../engine/core/resolver.ts";
+import { badRequest, HttpError, notFound } from "../../engine/errors.ts";
+import { isExternallyResolvable } from "../../engine/manifest/defaults.ts";
 import { logger } from "../../observability/mod.ts";
 import { payloadForFunc } from "../../utils/invoke.server.ts";
 import type {
@@ -49,7 +46,8 @@ const isInvokeFunc = (
 };
 
 /**
- * Converts an invoke payload into a resolvable object.
+ * Converts an invoke payload from an HTTP caller into a resolvable object.
+ * Marked `external` so the `invoke` resolver only runs loaders and actions.
  *
  * @param {InvokePayload<any>} p - The invoke payload.
  * @returns {Resolvable} The resolvable object.
@@ -58,7 +56,7 @@ export const payloadToResolvable = (
   p: InvokePayload<any>,
 ): Resolvable => {
   if (isInvokeFunc(p)) {
-    return payloadForFunc(p);
+    return payloadForFunc(p, "external");
   }
 
   const resolvable: Resolvable = {};
@@ -71,49 +69,38 @@ export const payloadToResolvable = (
 const MAX_PAYLOAD_DEPTH = 64;
 
 /**
- * Invoke payloads come from the request, and the resolver resolves every
+ * Invoke payloads come from the request, and the engine resolves every
  * `__resolveType` nested in their props before the invoked block runs, so the
- * `invoke` resolver's own check would come too late for them. Refuse any that
- * names a block `invoke` may not call (see INVOCABLE_BLOCK_TYPES).
+ * `invoke` resolver's own check (`source: "external"`) comes too late for
+ * them. Refuse any that names something an external caller may not run (see
+ * isExternallyResolvable), with the same 404 as that check.
  */
-const assertInvocablePayload = async (
+const assertExternallyResolvable = async (
   payload: unknown,
   state: State<any>,
 ): Promise<void> => {
-  const resolveTypes = new Set<string>();
+  const resolveTypes = new Set<unknown>();
   const walk = (value: unknown, depth: number) => {
     if (value === null || typeof value !== "object") return;
     if (depth > MAX_PAYLOAD_DEPTH) {
-      throw forbidden({ code: "403", message: "Invoke payload too deep" });
-    }
-    if (Array.isArray(value)) {
-      for (const item of value) walk(item, depth + 1);
-      return;
+      badRequest({ message: "invoke props too deep", code: "PROPS_TOO_DEEP" });
     }
     for (const [key, item] of Object.entries(value)) {
-      if (key === "__resolveType" && typeof item === "string") {
-        resolveTypes.add(item);
-      } else {
-        walk(item, depth + 1);
-      }
+      // Whatever its value: the engine looks up non-strings too.
+      if (key === "__resolveType") resolveTypes.add(item);
+      else walk(item, depth + 1);
     }
   };
   walk(payload, 0);
   if (resolveTypes.size === 0) return;
 
-  const runtime = await context.runtime;
-  if (!runtime) {
-    throw forbidden({ code: "403", message: "Block is not invocable" });
-  }
-  const resolvers = runtime.resolver.getResolvers();
-  const resolvables = await state.resolve({
-    __resolveType: "resolvables",
-  }) as Record<string, Resolvable>;
+  // This request's resolvers and decofile, as the engine will use them.
+  const ctx = await state.resolve<
+    Pick<BaseContext, "resolvers" | "resolvables">
+  >("state");
   for (const resolveType of resolveTypes) {
-    if (
-      !isInvocableBlockType(blockTypeOf(resolveType, resolvers, resolvables))
-    ) {
-      throw forbidden({ code: "403", message: "Block is not invocable" });
+    if (!isExternallyResolvable(resolveType, ctx)) {
+      notFound({ message: "block not found", code: "BLOCK_NOT_FOUND" });
     }
   }
 };
@@ -129,7 +116,7 @@ export const batchInvoke = async (
   payload: InvokePayload<any>,
   state: State<any>,
 ): Promise<any> => {
-  await assertInvocablePayload(payload, state);
+  await assertExternallyResolvable(payload, state);
   return await state.resolve(
     payloadToResolvable(payload),
     {
@@ -158,7 +145,7 @@ export const invoke = async (
     props,
     select,
   };
-  await assertInvocablePayload(props, state);
+  await assertExternallyResolvable(props, state);
 
   return await state.resolve(payloadToResolvable(invokeFunc), {
     resolveChain: [{ type: "resolver", value: "invoke" }],

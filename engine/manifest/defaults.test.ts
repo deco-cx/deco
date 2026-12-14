@@ -1,98 +1,75 @@
 // deno-lint-ignore-file no-explicit-any
-import { assertEquals, assertRejects } from "@std/assert";
-import { HttpError } from "../errors.ts";
+import { assert } from "@std/assert";
 import type { Resolver, ResolverMap } from "../core/resolver.ts";
-import defaults, {
-  blockTypeOf,
-  INVOKE_PREFIX_KEY,
-  isInvocableBlockType,
-} from "./defaults.ts";
+import defaults, { isExternallyResolvable } from "./defaults.ts";
 
-const typed = (type: string): Resolver => {
-  const resolver: Resolver = (props: any) => Promise.resolve(props);
-  resolver.type = type;
-  return resolver;
+const typed = (type: string): Resolver =>
+  Object.assign((props: any) => props, { type });
+
+const ctx = {
+  resolvers: {
+    ...defaults,
+    "site/loaders/products.ts": typed("loaders"),
+    "site/actions/cart.ts": typed("actions"),
+    "site/sections/Widget.tsx": typed("sections"),
+    "site/apps/hub.ts": typed("apps"),
+    "website/matchers/always.ts": typed("matchers"),
+  } as unknown as ResolverMap,
+  resolvables: {
+    "Saved Products": { __resolveType: "site/loaders/products.ts" },
+    "Saved Widget": { __resolveType: "site/sections/Widget.tsx" },
+    "Alias of Saved Widget": { __resolveType: "Saved Widget" },
+    "Saved Preview": {
+      __resolveType: "preview",
+      block: "site/sections/Widget.tsx",
+    },
+    "Loop A": { __resolveType: "Loop B" },
+    "Loop B": { __resolveType: "Loop A" },
+  } as Record<string, any>,
 };
 
-const resolvers: ResolverMap = {
-  "site/loaders/products.ts": typed("loaders"),
-  "site/actions/cart.ts": typed("actions"),
-  [`${INVOKE_PREFIX_KEY}site/workflows/sync.ts`]: typed("workflows"),
-  "site/sections/Widget.tsx": typed("sections"),
-  "site/apps/hub.ts": typed("apps"),
-  "website/matchers/always.ts": typed("matchers"),
-  resolved: (props: any) => Promise.resolve(props),
-};
-
-const resolvables: Record<string, any> = {
-  "Saved Products": { __resolveType: "site/loaders/products.ts" },
-  "Saved Widget": {
-    __resolveType: "site/sections/Widget.tsx",
-    component: "/components/Cart.tsx",
-  },
-  "Alias of Saved Widget": { __resolveType: "Saved Widget" },
-  "Loop A": { __resolveType: "Loop B" },
-  "Loop B": { __resolveType: "Loop A" },
-};
-
-Deno.test("blockTypeOf", () => {
-  assertEquals(
-    blockTypeOf("site/loaders/products.ts", resolvers, resolvables),
-    "loaders",
-  );
-  assertEquals(
-    blockTypeOf("Alias of Saved Widget", resolvers, resolvables),
-    "sections",
-  );
-  assertEquals(blockTypeOf("resolved", resolvers, resolvables), undefined);
-  assertEquals(blockTypeOf("nothing", resolvers, resolvables), undefined);
-  // Cannot tell: not invocable.
-  assertEquals(
-    isInvocableBlockType(blockTypeOf("Loop A", resolvers, resolvables)),
-    false,
-  );
-});
-
-Deno.test("invoke only calls loaders, actions, functions and workflows", async (t) => {
-  const invoke = (block: string, props: unknown = {}) =>
-    defaults.invoke(
-      { block, props },
-      {
-        resolvers,
-        resolvables,
-        resolve: (value: any) => Promise.resolve(value),
-        resolveChain: [],
-      } as any,
-    );
-
+Deno.test("isExternallyResolvable allows loaders, actions and data built-ins", () => {
   for (
-    const block of [
+    const name of [
       "site/loaders/products.ts",
       "site/actions/cart.ts",
-      "site/workflows/sync.ts",
       "Saved Products",
+      "resolved",
+      "selectKeys",
+      "mergeProps",
     ]
   ) {
-    await t.step(`calls ${block}`, async () => {
-      await invoke(block);
-    });
+    assert(isExternallyResolvable(name, ctx), name);
   }
+});
 
+Deno.test("isExternallyResolvable refuses anything else", () => {
   for (
-    const block of [
+    const value of [
       "site/sections/Widget.tsx",
       "site/apps/hub.ts",
       "website/matchers/always.ts",
       "Saved Widget",
       "Alias of Saved Widget",
+      // built-ins that run a block by name or hand out the decofile
+      "preview",
+      "invoke",
+      "Saved Preview",
+      "state",
+      "resolvables",
+      "resolvers",
+      // cannot tell
+      "Loop A",
+      "nothing",
+      "constructor",
+      "__proto__",
+      // the engine looks these up as strings: ["x"] finds "x"
+      ["site/sections/Widget.tsx"],
+      { toString: () => "site/loaders/products.ts" },
+      1,
+      null,
     ]
   ) {
-    await t.step(`refuses ${block}`, async () => {
-      const err = await assertRejects(
-        () => invoke(block, { component: "/components/Other.tsx" }),
-        HttpError,
-      );
-      assertEquals(err.status, 403);
-    });
+    assert(!isExternallyResolvable(value, ctx), String(value));
   }
 });
