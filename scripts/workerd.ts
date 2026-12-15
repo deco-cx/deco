@@ -15,12 +15,23 @@
  *                                site files the decofile reads (redirects CSV)
  *   dist/worker/assets/          static/ + islands at /_frsh/js/<BUILD_ID>/
  *
+ * Plain static files (fonts, icons, svgs, images) get a browser cache of
+ * `public, max-age=86400, stale-while-revalidate=604800`; set
+ * DECO_STATIC_CACHE_CONTROL at build time to change it (`off` keeps Workers'
+ * `max-age=0, must-revalidate`), or put your own Cache-Control in
+ * static/_headers (then none is added).
+ *
  * Flags: `--no-minify`. Set DECO_LINK=/path/to/deco to bundle against a local
  * deco checkout (its version must match the site's @deco/deco).
  */
 import { copy, emptyDir, exists, walk } from "@std/fs";
 import { join, relative, resolve, SEPARATOR, toFileUrl } from "@std/path";
 import { SCHEMAS_FILE } from "../runtime/workerd/worker.ts";
+import {
+  countRules,
+  MAX_HEADER_RULES,
+  staticCacheRules,
+} from "./workerd_headers.ts";
 import {
   decofileLocalFiles,
   importResolver,
@@ -46,9 +57,6 @@ const ISLANDS_HEADERS = `/_frsh/js/*
   ! Cache-Control
   Cache-Control: public, max-age=31536000, immutable
 `;
-/** Workers Static Assets limit on `_headers` rules. */
-const MAX_HEADER_RULES = 100;
-
 /** The site's `_headers` files (if any) followed by the islands rule. */
 const mergeHeaders = async (sources: string[]): Promise<string> => {
   const parts: string[] = [];
@@ -57,11 +65,8 @@ const mergeHeaders = async (sources: string[]): Promise<string> => {
       parts.push((await Deno.readTextFile(source)).trimEnd());
     }
   }
-  // A rule starts with an unindented URL pattern (comments start with #).
-  const rules =
-    parts.join("\n").split("\n").filter((line) =>
-      line.trim() !== "" && !/^\s/.test(line) && !line.startsWith("#")
-    ).length;
+  const site = parts.join("\n");
+  const rules = countRules(site);
   if (rules + 1 > MAX_HEADER_RULES) {
     fail(
       `static/_headers has ${rules} rules; adding the islands cache rule ` +
@@ -69,7 +74,22 @@ const mergeHeaders = async (sources: string[]): Promise<string> => {
         "Assets. Merge some rules (e.g. into a wildcard).",
     );
   }
-  return [...parts, ISLANDS_HEADERS].join("\n\n");
+  // Default browser cache for plain static files (fonts and icons 1 day, images
+  // 1 hour, both with stale-while-revalidate), before
+  // the islands rule so that one still wins on /_frsh/js/*. Override with
+  // DECO_STATIC_CACHE_CONTROL at build time ("off" disables), or set your own
+  // Cache-Control in static/_headers.
+  const staticRules = staticCacheRules(
+    site,
+    Deno.env.get("DECO_STATIC_CACHE_CONTROL"),
+    1,
+  );
+  return [
+    ...parts,
+    ...(staticRules ? [staticRules.trimEnd()] : []),
+    ISLANDS_HEADERS,
+  ]
+    .join("\n\n");
 };
 /** Deno.cwd() inside the Worker. */
 const APP_ROOT = "/app";
