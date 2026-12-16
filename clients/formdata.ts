@@ -1,3 +1,5 @@
+import { isUnsafeKey, UnsafeKeyError } from "../utils/object.ts";
+
 /**
  * Escape all dots in a string.
  *
@@ -112,10 +114,14 @@ export function formDataToProps(formData: FormData): Record<string, any> {
 
   formData.forEach((value, key) => {
     const keys = key.split(/(?<!\\)\./).map(unescapeDots);
+    // Field names come from the request: never walk into the prototype chain.
+    if (keys.some(isUnsafeKey)) {
+      throw new UnsafeKeyError();
+    }
     let current = props;
 
     for (let i = 0; i < keys.length - 1; i++) {
-      if (!(keys[i] in current)) {
+      if (!Object.hasOwn(current, keys[i])) {
         if (isFinite(Number(keys[i + 1]))) {
           current[keys[i]] = [];
         } else {
