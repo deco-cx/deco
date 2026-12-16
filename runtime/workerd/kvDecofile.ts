@@ -9,11 +9,15 @@
  *   decofile:<id>          the decofile (id = the commit the Worker was built from)
  *   index:revision:<id>    its revision, checked every POLL_INTERVAL_MS
  *   redirect:<id>:<path>   one exact redirect each, outside the decofile
+ *   index:redirects:<id>   hashes of the paths that have one
  *
  * The builder writes `decofile:<sha>` before deploying; a content-only push
  * rewrites the live id's keys and the Worker swaps the new decofile in on its
  * next poll. When KV has nothing for this id, or can't be read, the embedded
  * decofile is served, as without fast deploy.
+ *
+ * KV bills every read, so the isolates of a data center share them
+ * (sharedRead.ts): the revision, the redirect index and the decofile itself.
  *
  * Evaluated with the Worker entry, before deco boots: only type imports from
  * deco here.
@@ -25,9 +29,23 @@ import type {
   OnChangeCallback,
 } from "../../engine/decofile/provider.ts";
 import { waitUntil } from "./context.ts";
+import { type SharedOwner, sharedReads } from "./sharedRead.ts";
 
-/** How often (ms) an isolate checks `index:revision:<id>`. */
+/** How often (ms) an isolate looks for a new revision: at its data center's copy
+ *  of `index:revision:<id>`, which is not a KV read. */
 export const POLL_INTERVAL_MS = 10_000;
+/** How long (ms) a data center uses one KV read of the revision. */
+export const REVISION_TTL_MS = 20_000;
+/** At most one KV read of the revision per isolate in this long (ms), which is
+ *  how an isolate polls when there is no copy to share. */
+export const KV_READ_INTERVAL_MS = 30_000;
+/** `cacheTtl` (s) of the polled keys: KV's minimum (its default is 60). With it
+ *  a publish shows within 60 s: 30 + REVISION_TTL_MS + POLL_INTERVAL_MS, or
+ *  30 + KV_READ_INTERVAL_MS when nothing is shared. */
+const POLL_CACHE_TTL_S = 30;
+/** How long (ms) an isolate keeps the redirect index before looking at its data
+ *  center's copy, which lives REDIRECT_TTL_MS. */
+export const REDIRECT_INDEX_MEMO_MS = 30_000;
 /** How long (ms) an isolate trusts a redirect lookup, hit or miss. A redirect
  *  edit doesn't change the decofile revision, so this is its propagation delay. */
 export const REDIRECT_TTL_MS = 60_000;
@@ -43,17 +61,21 @@ const utf8 = new TextEncoder();
  * (sdk/djb2.ts), which the writer stores as `index:revision:<id>` for exactly
  * these bytes. Copied byte for byte; change it only together with that one.
  */
-export const revisionOf = (snapshot: string): string => {
+export const revisionOf = (snapshot: string): string =>
+  djb2(snapshot).toString(36);
+
+/** Also the hash `index:redirects:<id>` holds for a normalized path. */
+const djb2 = (text: string): number => {
   let hash = 5381;
-  for (let i = 0; i < snapshot.length; i++) {
-    hash = ((hash << 5) + hash + snapshot.charCodeAt(i)) | 0;
+  for (let i = 0; i < text.length; i++) {
+    hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0;
   }
-  return (hash >>> 0).toString(36);
+  return hash >>> 0;
 };
 
 /** The part of a KV binding this reads. */
 export interface KVLike {
-  get(key: string): Promise<string | null>;
+  get(key: string, options?: { cacheTtl?: number }): Promise<string | null>;
 }
 
 /** A value at `redirect:<id>:<path>`: one rule, or several when sources fold
@@ -114,6 +136,8 @@ export interface KVDecofileOptions {
   deploymentId: string;
   /** The embedded decofile, served when KV has none. */
   fallback: DecofileProvider;
+  /** Whose copies these are. Without it nothing is shared. */
+  owner?: SharedOwner;
   now?: () => number;
 }
 
@@ -123,12 +147,23 @@ export interface KVDecofileProvider extends DecofileProvider {
 }
 
 export function kvDecofileProvider(
-  { kv, deploymentId: id, fallback, now = Date.now }: KVDecofileOptions,
+  { kv, deploymentId: id, fallback, owner, now = Date.now }: KVDecofileOptions,
 ): KVDecofileProvider {
   const callbacks = new Set<OnChangeCallback>();
   let current: { state: Decofile; revision: string } | null = null;
   let loaded: Promise<void> | undefined;
   let lastPoll = 0;
+  let revisionReadAt = -Infinity;
+  /** A revision KV announced whose decofile hasn't shown up yet. */
+  let pending: { revision: string; triedAt: number } | undefined;
+  /** The revision this isolate served before the current one. */
+  let previous: string | undefined;
+  /** `hashes` is null when the deployment has no index (synced before the key
+   *  existed): then every path is looked up by key. */
+  let redirectIndex:
+    | { hashes: Set<number> | null; expiresAt: number; readAt: number }
+    | undefined;
+  const shared = sharedReads({ owner, hash: revisionOf, waitUntil, now });
   const redirects = new Map<
     string,
     { value: StoredRedirect | StoredRedirect[] | null; expiresAt: number }
@@ -139,18 +174,75 @@ export function kvDecofileProvider(
   // fresh revision can come back next to a stale cached snapshot, and pairing
   // them would pin the old content under the new revision (and seed the page
   // cache with it).
-  const read = async () => {
-    const snapshot = await kv.get(`decofile:${id}`);
+  // `announced` only says which copy to look for first.
+  const read = async (
+    announced?: string | null,
+    options?: { cacheTtl: number },
+  ) => {
+    const copy = announced &&
+      await shared.readSnapshot(`decofile:${id}`, announced);
+    if (copy) {
+      return { state: JSON.parse(copy) as Decofile, revision: announced };
+    }
+    const snapshot = await kv.get(`decofile:${id}`, options);
     if (!snapshot) return null;
-    return {
-      state: JSON.parse(snapshot) as Decofile,
-      revision: revisionOf(snapshot),
-    };
+    const state = JSON.parse(snapshot) as Decofile;
+    const revision = revisionOf(snapshot);
+    waitUntil(shared.writeSnapshot(`decofile:${id}`, revision, snapshot));
+    return { state, revision };
+  };
+
+  const readRevision = async (allowLoad: boolean) =>
+    (await shared.read({
+      key: `index:revision:${id}`,
+      ttlMs: REVISION_TTL_MS,
+      allowLoad,
+      load: () => {
+        revisionReadAt = now();
+        return kv.get(`index:revision:${id}`, { cacheTtl: POLL_CACHE_TTL_S });
+      },
+    }))?.value;
+
+  // Worth a read at boot only to find a copy of the decofile.
+  const firstRead = async () =>
+    read(
+      shared.enabled() ? await readRevision(true).catch(() => null) : null,
+    );
+
+  /** Whether `path` may have a redirect of its own. Only finished values are
+   *  kept: a request never waits on another's read. */
+  const mayRedirect = async (path: string): Promise<boolean> => {
+    const t = now();
+    const known = redirectIndex;
+    if (!known || t >= known.expiresAt) {
+      const next = { hashes: known?.hashes ?? null, readAt: known?.readAt };
+      const read = await shared.read({
+        key: `index:redirects:${id}`,
+        ttlMs: REDIRECT_TTL_MS,
+        allowLoad: t - (known?.readAt ?? -Infinity) >= REDIRECT_TTL_MS,
+        load: () => {
+          next.readAt = t;
+          return kv.get(`index:redirects:${id}`, {
+            cacheTtl: POLL_CACHE_TTL_S,
+          });
+        },
+      });
+      if (read) {
+        const hashes = read.value === null ? null : JSON.parse(read.value);
+        next.hashes = Array.isArray(hashes) ? new Set<number>(hashes) : null;
+      }
+      redirectIndex = {
+        hashes: next.hashes,
+        readAt: next.readAt ?? -Infinity,
+        expiresAt: t + REDIRECT_INDEX_MEMO_MS,
+      };
+    }
+    return redirectIndex!.hashes?.has(djb2(path)) ?? true;
   };
 
   // The first read happens in deco's boot, inside the boot request.
   const ensureLoaded = () =>
-    loaded ??= read().then((value) => {
+    loaded ??= firstRead().then((value) => {
       current = value;
       if (!value) {
         console.warn(
@@ -175,11 +267,25 @@ export function kvDecofileProvider(
     waitUntil(
       (async () => {
         // The key is only a cheap "something changed" signal.
-        const revision = await kv.get(`index:revision:${id}`);
+        const revision = await readRevision(
+          t - revisionReadAt >= KV_READ_INTERVAL_MS,
+        );
         if (!revision || revision === current?.revision) return;
-        const next = await read();
+        // Its decofile was asked for moments ago and wasn't there yet: don't
+        // download the same megabytes on every poll.
+        if (
+          pending?.revision === revision &&
+          t - pending.triedAt < KV_READ_INTERVAL_MS
+        ) return;
+        pending = { revision, triedAt: t };
+        // Back to the previous revision: a rollback, or a shared copy that is
+        // late. Only KV can tell, so the decofile comes from there.
+        const next = await read(revision === previous ? null : revision, {
+          cacheTtl: POLL_CACHE_TTL_S,
+        });
         // Still the cached old snapshot: keep polling until it expires.
         if (!next || next.revision === current?.revision) return;
+        previous = current?.revision;
         current = next;
         redirects.clear();
         await Promise.all([...callbacks].map((cb) => cb()));
@@ -209,7 +315,8 @@ export function kvDecofileProvider(
     // A failure here (KV, a malformed value) must not fail a page that would
     // render: it is no redirect.
     async exactRedirect(pathname) {
-      const key = `redirect:${id}:${normalizePath(pathname)}`;
+      const path = normalizePath(pathname);
+      const key = `redirect:${id}:${path}`;
       // Longer than a KV key can be: the writer keeps such rules in the decofile.
       if (utf8.encode(key).length > MAX_KV_KEY_BYTES) return null;
       try {
@@ -218,6 +325,8 @@ export function kvDecofileProvider(
         if (cached && cached.expiresAt > now()) {
           value = cached.value;
         } else {
+          // A failed index read is no index: the path is asked for by key.
+          if (!await mayRedirect(path).catch(() => true)) return null;
           const raw = await kv.get(key);
           value = raw ? JSON.parse(raw) : null;
           redirects.delete(key);
