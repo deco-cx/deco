@@ -53,21 +53,48 @@ export const isUnsafeKey = (key: string): boolean => {
   return true; // too many encoding layers, treat as hostile
 };
 
+/**
+ * Thrown when a hostile key (prototype pollution attempt) is detected.
+ * Public routes translate it into an HTTP 400 (see runtime/middleware.ts).
+ * The message intentionally does not echo the offending payload.
+ */
+export class UnsafeKeyError extends Error {
+  constructor() {
+    super("Bad request: invalid key in request");
+    this.name = "UnsafeKeyError";
+  }
+}
+
+/** Throws UnsafeKeyError if any dot-separated segment of the path is unsafe. */
+export const assertSafePath = (path: string): void => {
+  if (isUnsafeKey(path) || path.split(".").some((k) => isUnsafeKey(k))) {
+    throw new UnsafeKeyError();
+  }
+};
+
 const hasOwn = (o: unknown, k: PropertyKey): boolean =>
   o !== null && o !== undefined && Object.prototype.hasOwnProperty.call(o, k);
 
 /**
- * Recursively removes unsafe keys from parsed (JSON) data.
+ * Recursively validates parsed (JSON) data, throwing UnsafeKeyError when an
+ * unsafe key (or an unsafe selectKeys path) is found.
  */
 export const sanitizeDeep = <T>(value: T): T => {
   if (Array.isArray(value)) {
     for (const v of value) sanitizeDeep(v);
   } else if (value !== null && typeof value === "object") {
     for (const k of Object.keys(value)) {
-      if (isUnsafeKey(k)) {
-        delete (value as Record<string, unknown>)[k];
-      } else {
-        sanitizeDeep((value as Record<string, unknown>)[k]);
+      if (isUnsafeKey(k)) throw new UnsafeKeyError();
+      sanitizeDeep((value as Record<string, unknown>)[k]);
+    }
+    const { __resolveType, keys } = value as Record<string, unknown>;
+    if (
+      typeof __resolveType === "string" &&
+      __resolveType.endsWith("selectKeys") &&
+      Array.isArray(keys)
+    ) {
+      for (const k of keys) {
+        if (typeof k === "string") assertSafePath(k);
       }
     }
   }
@@ -91,7 +118,8 @@ const pickPath = <T>(
   }
 
   const [first, ...rest] = keys as [keyof T, ...string[]];
-  if (isUnsafeKey(String(first)) || obj === null || obj === undefined) {
+  if (isUnsafeKey(String(first))) throw new UnsafeKeyError();
+  if (obj === null || obj === undefined) {
     return;
   }
   if (!hasOwn(obj, first)) {
@@ -162,6 +190,7 @@ export const pickPaths = <T, K extends DotNestedKeys<T>>(
   const newObj: Partial<T> | Array<any> = Array.isArray(obj)
     ? new Array(obj.length)
     : {};
+  for (const path of paths) assertSafePath(path as string);
   for (const path of paths) {
     pickPath(obj, newObj as Partial<T>, (path as string).split("."));
   }
@@ -178,7 +207,7 @@ export const buildObj = (
   [keys, value]: [string[], string],
 ) => {
   if (keys.some((k) => isUnsafeKey(k) || isUnsafeKey(k.split("[")[0]))) {
-    return;
+    throw new UnsafeKeyError();
   }
   const [first, ...rest] = keys;
   let key: string | number = first;

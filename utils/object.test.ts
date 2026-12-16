@@ -1,5 +1,5 @@
-import { assertArrayIncludes, assertEquals } from "@std/assert";
-import { pickPaths } from "../utils/object.ts";
+import { assertArrayIncludes, assertEquals, assertThrows } from "@std/assert";
+import { pickPaths, UnsafeKeyError } from "../utils/object.ts";
 
 Deno.test("pickpaths", async (t) => {
   const testObj = {
@@ -75,6 +75,10 @@ import { bodyFromUrl } from "./http.ts";
 import { buildObj } from "./object.ts";
 import selectKeysManifest from "../engine/manifest/defaults.ts";
 
+// handler.tsx first avoids a circular-import init-order error in middleware.ts
+await import("../runtime/handler.tsx");
+const { createHandler } = await import("../runtime/middleware.ts");
+
 const b64 = (o: unknown) => btoa(encodeURIComponent(JSON.stringify(o)));
 const clean = () => {
   assertEquals(({} as Record<string, unknown>).redirect, undefined);
@@ -87,7 +91,6 @@ const clean = () => {
 
 Deno.test("prototype pollution: bodyFromUrl query string", () => {
   const vectors = [
-    "proto.redirect=BAD",
     "__proto__.redirect=BAD",
     "constructor.prototype.redirect=BAD",
     "a.__proto__.redirect=BAD",
@@ -100,10 +103,16 @@ Deno.test("prototype pollution: bodyFromUrl query string", () => {
     "%255F%255Fproto%255F%255F.redirect=BAD",
     "%25255F%25255Fproto%25255F%25255F.redirect=BAD",
     "a.%2563onstructor.prototype.redirect=BAD",
-    "toString.redirect=BAD",
-    "hasOwnProperty.redirect=BAD",
   ];
   for (const v of vectors) {
+    assertThrows(
+      () => bodyFromUrl("props", new URL(`http://x/live/invoke/a?${v}`)),
+      UnsafeKeyError,
+    );
+    clean();
+  }
+  // inherited (non-hostile-named) keys are never written through
+  for (const v of ["toString.redirect=BAD", "hasOwnProperty.redirect=BAD"]) {
     bodyFromUrl("props", new URL(`http://x/live/invoke/a?${v}`));
     clean();
   }
@@ -123,8 +132,14 @@ Deno.test("prototype pollution: legit paths still work", () => {
 
 Deno.test("prototype pollution: buildObj directly", () => {
   const o = {};
-  buildObj(o, [["__proto__", "redirect"], "BAD"]);
-  buildObj(o, [["constructor", "prototype", "redirect"], "BAD"]);
+  assertThrows(
+    () => buildObj(o, [["__proto__", "redirect"], "BAD"]),
+    UnsafeKeyError,
+  );
+  assertThrows(
+    () => buildObj(o, [["constructor", "prototype", "redirect"], "BAD"]),
+    UnsafeKeyError,
+  );
   clean();
   assertEquals(Object.keys(o), []);
 });
@@ -141,9 +156,8 @@ Deno.test("prototype pollution: base64 props", () => {
   ];
   for (const p of payloads) {
     const url = new URL(`http://x/?props=${encodeURIComponent(b64(p))}`);
-    const r = bodyFromUrl("props", url);
+    assertThrows(() => bodyFromUrl("props", url), UnsafeKeyError);
     clean();
-    assertEquals(Object.hasOwn(r, "constructor"), false);
   }
 });
 
@@ -159,17 +173,52 @@ Deno.test("prototype pollution: selectKeys / pickPaths", () => {
       "a.__proto__.redirect",
       "list.constructor.prototype.redirect",
       "%5F%5Fproto%5F%5F.redirect",
-      "toString.redirect",
     ]
   ) {
-    selectKeys({ obj, keys: [k] });
-    pickPaths(obj, [k] as never);
+    assertThrows(() => selectKeys({ obj, keys: [k] }), UnsafeKeyError);
+    assertThrows(() => pickPaths(obj, [k] as never), UnsafeKeyError);
     clean();
   }
+  // inherited keys are skipped, not written
+  selectKeys({ obj, keys: ["toString.redirect"] });
+  clean();
   assertEquals(typeof Object.prototype.toString, "function");
   assertEquals(
     Object.hasOwn(Object.prototype.toString, "redirect"),
     false,
   );
   assertEquals(selectKeys({ obj, keys: ["a.b"] }), { a: { b: 1 } });
+});
+
+Deno.test("prototype pollution: routes answer 400 without echoing payload", async () => {
+  const handler = createHandler(
+    ((ctx: { req: { raw: Request } }) => {
+      bodyFromUrl("props", new URL(ctx.req.raw.url));
+      return new Response("ok");
+    }) as never,
+  );
+  const hostile = [
+    "http://x/live/invoke/a?__proto__.redirect=BAD",
+    `http://x/live/invoke/a?props=${
+      encodeURIComponent(b64({
+        __resolveType: "selectKeys",
+        obj: {},
+        keys: ["constructor.prototype.redirect"],
+      }))
+    }`,
+  ];
+  for (const u of hostile) {
+    const ctx = { req: { raw: new Request(u), routePath: "/" }, var: {} };
+    // deno-lint-ignore no-explicit-any
+    const res = await (handler as any)(ctx, () => {}) as Response;
+    assertEquals(res.status, 400);
+    assertEquals((await res.text()).includes("BAD"), false);
+    clean();
+  }
+  // deno-lint-ignore no-explicit-any
+  const ok = await (handler as any)(
+    { req: { raw: new Request("http://x/?a.b=1"), routePath: "/" }, var: {} },
+    () => {},
+  ) as Response;
+  assertEquals(ok.status, 200);
 });
