@@ -281,6 +281,40 @@ Deno.test("exact redirects: with an index, a path without one never reads KV", a
   assertEquals((await provider.exactRedirect!("/p/1"))?.to, "/x");
 });
 
+Deno.test("exact redirects: one request reads an expired index, whatever it holds", async () => {
+  const INDEX = `index:redirects:${ID}`;
+  const kv = memoryKV({ [INDEX]: "[]" });
+  let t = 0;
+  const provider = kvDecofileProvider({
+    kv,
+    deploymentId: ID,
+    fallback: embedded,
+    now: () => t,
+  });
+  const visit = (paths: string[]) =>
+    Promise.all(paths.map((path) => provider.exactRedirect!(path)));
+  const indexReads = () => kv.reads.filter((key) => key === INDEX).length;
+
+  await visit(["/a"]);
+  for (t = 10_000; t <= REDIRECT_TTL_MS; t += 10_000) {
+    await visit(["/b", "/c", "/d"]);
+  }
+  assertEquals(indexReads(), 2, "one a minute, not one per request");
+  assertEquals(kv.reads.length, 2);
+
+  // Malformed: every path is looked up by key, and the index isn't read again
+  // on each request.
+  kv.data.set(INDEX, "{oops");
+  t = REDIRECT_TTL_MS * 3;
+  await visit(["/e"]);
+  await visit(["/f"]);
+  assertEquals(indexReads(), 3);
+  assertEquals(kv.reads.slice(-2), [
+    `redirect:${ID}:/e`,
+    `redirect:${ID}:/f`,
+  ]);
+});
+
 // --- The isolates of a data center share their KV reads ---
 
 const OWNER = { site: "store", secret: "s" };
@@ -383,13 +417,16 @@ Deno.test("shared: a late copy of the revision never brings the old content back
     await request(() => provider.state());
     const old = new Map(copies);
 
-    kv.data.set(`decofile:${ID}`, V2);
-    kv.data.set(`index:revision:${ID}`, revisionOf(V2));
-    t = KV_READ_INTERVAL_MS;
-    await request(() => provider.state());
-    assertEquals(provider.kvRevision(), revisionOf(V2));
+    const V3 = JSON.stringify({ home: { v: 3 } });
+    for (const content of [V2, V3]) {
+      kv.data.set(`decofile:${ID}`, content);
+      kv.data.set(`index:revision:${ID}`, revisionOf(content));
+      t += KV_READ_INTERVAL_MS;
+      await request(() => provider.state());
+      assertEquals(provider.kvRevision(), revisionOf(content));
+    }
 
-    // Another isolate, which had asked KV before the publish, writes late.
+    // Another isolate, which had asked KV before both publishes, writes late.
     for (const [key, res] of old) {
       const headers = new Headers(res.headers);
       if (headers.has("x-deco-read-at")) {
@@ -399,8 +436,8 @@ Deno.test("shared: a late copy of the revision never brings the old content back
     }
     t += POLL_INTERVAL_MS;
     await request(() => provider.state());
-    assertEquals(provider.kvRevision(), revisionOf(V2));
-    assertEquals(changes, 1);
+    assertEquals(provider.kvRevision(), revisionOf(V3));
+    assertEquals(changes, 2);
 
     // A real rollback still goes through.
     kv.data.set(`decofile:${ID}`, V1);
