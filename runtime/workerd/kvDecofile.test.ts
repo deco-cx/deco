@@ -281,6 +281,27 @@ Deno.test("exact redirects: with an index, a path without one never reads KV", a
   assertEquals((await provider.exactRedirect!("/p/1"))?.to, "/x");
 });
 
+Deno.test("exact redirects: an index that fails to load is not asked for on every request", async () => {
+  const INDEX = `index:redirects:${ID}`;
+  let asked = 0;
+  const provider = kvDecofileProvider({
+    kv: {
+      get: (key) => {
+        if (key !== INDEX) return Promise.resolve(null);
+        asked++;
+        return Promise.reject(new Error("KV down"));
+      },
+    },
+    deploymentId: ID,
+    fallback: embedded,
+    now: () => 0,
+  });
+  for (const path of ["/a", "/b", "/c"]) {
+    assertEquals(await provider.exactRedirect!(path), null);
+  }
+  assertEquals(asked, 1);
+});
+
 Deno.test("exact redirects: one request reads an expired index, whatever it holds", async () => {
   const INDEX = `index:redirects:${ID}`;
   const kv = memoryKV({ [INDEX]: "[]" });
@@ -445,6 +466,43 @@ Deno.test("shared: a late copy of the revision never brings the old content back
     t += KV_READ_INTERVAL_MS;
     await request(() => provider.state());
     assertEquals(provider.kvRevision(), revisionOf(V1));
+  }));
+
+Deno.test("shared: a revision KV contradicted is not taken from a copy later", () =>
+  withDataCenter(async (copies) => {
+    const V3 = JSON.stringify({ home: { v: 3 } });
+    const kv = memoryKV({
+      [`decofile:${ID}`]: V2,
+      [`index:revision:${ID}`]: revisionOf(V2),
+    });
+    let t = 0;
+    const isolate = () =>
+      kvDecofileProvider({
+        kv,
+        deploymentId: ID,
+        fallback: embedded,
+        owner: OWNER,
+        now: () => t,
+      });
+    await request(() => isolate().state()); // leaves a copy of V2
+    const v2 = new Map(copies);
+
+    // This isolate is on V1 when the index still says V2 but KV holds V3.
+    copies.clear();
+    kv.data.set(`decofile:${ID}`, V1);
+    kv.data.set(`index:revision:${ID}`, revisionOf(V1));
+    const provider = isolate();
+    await request(() => provider.state());
+    kv.data.set(`decofile:${ID}`, V3);
+    kv.data.set(`index:revision:${ID}`, revisionOf(V2));
+    t = KV_READ_INTERVAL_MS;
+    await request(() => provider.state());
+    assertEquals(provider.kvRevision(), revisionOf(V3));
+
+    for (const [key, res] of v2) if (!copies.has(key)) copies.set(key, res);
+    t += KV_READ_INTERVAL_MS;
+    await request(() => provider.state());
+    assertEquals(provider.kvRevision(), revisionOf(V3));
   }));
 
 Deno.test("shared: another secret, or a truncated copy, is a miss", () =>

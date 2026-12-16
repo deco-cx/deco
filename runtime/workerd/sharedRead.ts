@@ -128,8 +128,8 @@ export function sharedReads(
   // Finished addresses of the polled keys, so a poll doesn't pay the HMAC again.
   const addresses = new Map<string, string>();
   const entryOf = async (key: string, keep = true) => {
-    const cache = owner && defaultCache();
-    if (!cache) return undefined;
+    const cache = owner?.site && owner.secret ? defaultCache() : undefined;
+    if (!cache || !owner) return undefined;
     const url = addresses.get(key) ?? await addressOf(owner, key);
     if (keep) addresses.set(key, url);
     return { cache, url };
@@ -138,7 +138,8 @@ export function sharedReads(
     entryOf(`${key}@${revision}`, false);
 
   return {
-    enabled: () => owner !== undefined && defaultCache() !== undefined,
+    enabled: () =>
+      Boolean(owner?.site && owner.secret) && defaultCache() !== undefined,
 
     async read({ key, ttlMs, load, allowLoad }) {
       const entry = await entryOf(key);

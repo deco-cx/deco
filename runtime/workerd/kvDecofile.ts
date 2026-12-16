@@ -171,8 +171,14 @@ export function kvDecofileProvider(
   let revisionReadAt = -Infinity;
   /** A revision KV announced whose decofile hasn't shown up yet. */
   let pending: { revision: string; triedAt: number } | undefined;
-  /** Revisions this isolate has served and left, newest last. */
+  /** Revisions this isolate has served and left, or that KV contradicted,
+   *  newest last: a shared copy of these may be late. */
   const left: string[] = [];
+  const leave = (revision: string) => {
+    if (left.includes(revision)) return;
+    left.push(revision);
+    if (left.length > MAX_LEFT_REVISIONS) left.shift();
+  };
   /** `hashes` is null when the deployment has no index (synced before the key
    *  existed): then every path is looked up by key. */
   let redirectIndex: {
@@ -256,6 +262,15 @@ export function kvDecofileProvider(
         readAt = t;
         return kv.get(`index:redirects:${id}`, { cacheTtl: POLL_CACHE_TTL_S });
       },
+    }).catch((err) => {
+      // Look paths up by key for a moment, not a failed read per request.
+      redirectIndex ??= {
+        hashes: null,
+        readAt: -Infinity,
+        expiresAt: t + REDIRECT_INDEX_CLAIM_MS,
+        claimedUntil: 0,
+      };
+      throw err;
     });
     // No copy, and this isolate read KV less than a TTL ago: keep what it has.
     if (!read && known) {
@@ -315,10 +330,11 @@ export function kvDecofileProvider(
         const next = await read(left.includes(revision) ? null : revision, {
           cacheTtl: POLL_CACHE_TTL_S,
         });
+        // KV holds something else: it is the one to ask about this revision.
+        if (next && next.revision !== revision) leave(revision);
         // Still the cached old snapshot: keep polling until it expires.
         if (!next || next.revision === current?.revision) return;
-        if (current) left.push(current.revision);
-        if (left.length > MAX_LEFT_REVISIONS) left.shift();
+        if (current) leave(current.revision);
         current = next;
         redirects.clear();
         await Promise.all([...callbacks].map((cb) => cb()));

@@ -116,8 +116,9 @@ them):
 - **Reads**: the first request loads `decofile:<id>`; afterwards each isolate
   looks for a new `index:revision:<id>` every 10 s, in `waitUntil`, and swaps
   the new decofile in (deco reinstalls its apps, as on a Knative publish),
-  within about 60 s of a publish. When KV has no decofile for this id, or can't
-  be read, the embedded one is served.
+  within about 60 s of a publish (90 s when KV shows the revision before the
+  decofile). When KV has no decofile for this id, or can't be read, the embedded
+  one is served.
 - **Shared by data center** (`sharedRead.ts`): KV bills every read, so the
   isolate that finds no fresh copy in `caches.default` reads KV and the others
   take its answer. The revision is used for 20 s, the redirect index for 60 s,
