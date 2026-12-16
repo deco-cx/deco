@@ -4,7 +4,7 @@
 import { context } from "../deco.ts";
 import { DomInspector, DomInspectorActivators } from "../deps.ts";
 import type { Flag, Site } from "../types.ts";
-import { adminDomains, landingPageDomain } from "../utils/admin.ts";
+import { editorOrigins } from "../utils/admin.ts";
 
 const IS_LOCALHOST = context.deploymentId === undefined;
 
@@ -64,11 +64,11 @@ const DomInspectorActivators = {
 ${DomInspector.toString()}`
   : "";
 
-// Origins allowed to run scripts on this page via `editor::inject`: the deco
-// admin and Studio (plus ADMIN_DOMAINS), and the old admin at deco.cx/admin.
-const TRUSTED_EDITOR_ORIGINS = [...adminDomains, ...landingPageDomain];
-
-/** Exported for tests only; runs in the browser as an inline script. */
+/**
+ * Exported for tests only; runs in the browser as an inline script, so it can
+ * use nothing from this module's scope.
+ * @param trustedOrigins origins whose window may send `editor::inject`
+ */
 export const main = (trustedOrigins: string[]) => {
   const WINDOW =
     (globalThis as unknown as { window: Window & DecoWindow }).window;
@@ -116,10 +116,40 @@ export const main = (trustedOrigins: string[]) => {
     }
   };
 
+  const isLoopback = (origin: string) => {
+    try {
+      const { protocol, hostname } = new URL(origin);
+      return (protocol === "http:" || protocol === "https:") &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(hostname);
+    } catch {
+      return false;
+    }
+  };
+
+  // Any page can postMessage a framed or opened storefront, so `editor::inject`
+  // only runs a script sent by the editor that embeds this page.
+  const isTrustedEditor = (event: MessageEvent<LiveEvent>) => {
+    // The sender must be the frame embedding this page: never a window that
+    // opened it, a sibling frame or a nested one.
+    if (WINDOW === WINDOW.parent || event.source !== WINDOW.parent) {
+      return false;
+    }
+    // Sandboxed frames and `data:` documents report the opaque origin "null".
+    if (event.origin === "null") {
+      return false;
+    }
+    if (trustedOrigins.includes(event.origin)) {
+      return true;
+    }
+    // Local development only: a page on localhost also trusts an editor on
+    // another local port. A deployed page never trusts a local origin.
+    return isLoopback(WINDOW.location.origin) && isLoopback(event.origin);
+  };
+
   const onMessage = (event: MessageEvent<LiveEvent>) => {
     const { data } = event;
 
-    switch (data.type) {
+    switch (data?.type) {
       case "scrollToComponent": {
         const findById = document
           .getElementById(data.args.id);
@@ -147,25 +177,7 @@ export const main = (trustedOrigins: string[]) => {
         return;
       }
       case "editor::inject": {
-        // Any page can postMessage a framed or opened storefront. Without this
-        // check, any origin could run code on it.
-        // A page on localhost also trusts other localhost ports: Studio or the
-        // admin run locally. Sending from there already means running code on
-        // this machine.
-        const isLoopback = (origin: string) => {
-          try {
-            return ["localhost", "127.0.0.1", "[::1]"].includes(
-              new URL(origin).hostname,
-            );
-          } catch {
-            return false;
-          }
-        };
-        if (
-          event.origin !== WINDOW.location.origin &&
-          !trustedOrigins.includes(event.origin) &&
-          !(isLoopback(WINDOW.location.origin) && isLoopback(event.origin))
-        ) {
+        if (!isTrustedEditor(event)) {
           return;
         }
         return eval(data.args.script);
@@ -214,7 +226,7 @@ function LiveControls({ site, page, flags }: Props) {
         type="module"
         dangerouslySetInnerHTML={{
           __html: `${domInspectorModule}\n(${main})(${
-            JSON.stringify(TRUSTED_EDITOR_ORIGINS)
+            JSON.stringify(editorOrigins)
           })`,
         }}
       />
