@@ -31,6 +31,49 @@ export type DotNestedKeys<T> = NonNullable<T> extends (infer TE)[]
   ? DotNestedKeysTruncate<TE, 6>
   : DotNestedKeysTruncate<T, 6>;
 
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Returns true if the key (also after repeated URL-decoding) is one that can
+ * be used for prototype pollution.
+ */
+export const isUnsafeKey = (key: string): boolean => {
+  let current = key;
+  for (let i = 0; i < 5; i++) {
+    if (UNSAFE_KEYS.has(current.trim())) return true;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return false;
+    }
+    if (decoded === current) return false;
+    current = decoded;
+  }
+  return true; // too many encoding layers, treat as hostile
+};
+
+const hasOwn = (o: unknown, k: PropertyKey): boolean =>
+  o !== null && o !== undefined && Object.prototype.hasOwnProperty.call(o, k);
+
+/**
+ * Recursively removes unsafe keys from parsed (JSON) data.
+ */
+export const sanitizeDeep = <T>(value: T): T => {
+  if (Array.isArray(value)) {
+    for (const v of value) sanitizeDeep(v);
+  } else if (value !== null && typeof value === "object") {
+    for (const k of Object.keys(value)) {
+      if (isUnsafeKey(k)) {
+        delete (value as Record<string, unknown>)[k];
+      } else {
+        sanitizeDeep((value as Record<string, unknown>)[k]);
+      }
+    }
+  }
+  return value;
+};
+
 const pickPath = <T>(
   obj: T,
   current: Partial<T> | Array<any>,
@@ -48,11 +91,26 @@ const pickPath = <T>(
   }
 
   const [first, ...rest] = keys as [keyof T, ...string[]];
+  if (isUnsafeKey(String(first)) || obj === null || obj === undefined) {
+    return;
+  }
+  if (!hasOwn(obj, first)) {
+    return;
+  }
   if (keys.length === 1) {
     (current as Partial<T>)[first] = obj[first];
     return;
   }
   const c = current as Record<keyof T, {}>;
+  if (!hasOwn(c, first)) {
+    // only ever write own properties on the accumulator
+    Object.defineProperty(c, first, {
+      value: undefined,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
   if (Array.isArray(obj[first])) {
     c[first] ??= new Array((obj[first] as Array<any>).length);
     let idx = 0;
@@ -119,16 +177,25 @@ export const buildObj = (
   partial: Record<string, any>,
   [keys, value]: [string[], string],
 ) => {
+  if (keys.some((k) => isUnsafeKey(k) || isUnsafeKey(k.split("[")[0]))) {
+    return;
+  }
   const [first, ...rest] = keys;
   let key: string | number = first;
   if (first.endsWith("]")) {
     const [arrKey, idx] = first.split("[");
-    partial[arrKey] ??= [];
+    if (!hasOwn(partial, arrKey) || !Array.isArray(partial[arrKey])) {
+      partial[arrKey] = [];
+    }
     const idxNumber = +idx.substring(0, idx.length - 1);
     rest.unshift(idxNumber.toString());
     key = arrKey;
-  } else {
-    partial[first] ??= {};
+  } else if (
+    rest.length > 0 &&
+    (!hasOwn(partial, first) || typeof partial[first] !== "object" ||
+      partial[first] === null)
+  ) {
+    partial[first] = {};
   }
   if (rest.length === 0) {
     partial[key] = isNumber.test(value) ? +value : value;
