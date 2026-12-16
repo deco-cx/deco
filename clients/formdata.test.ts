@@ -1,4 +1,5 @@
 import { assertEquals, assertThrows } from "jsr:@std/assert";
+import { UnsafeKeyError } from "../utils/object.ts";
 import { formDataToProps, propsToFormData } from "./formdata.ts";
 
 const EXAMPLE_FILE = new File(["foo"], "foo.txt");
@@ -123,4 +124,26 @@ Deno.test("formDataToProps", async (t) => {
       "foo.bar": "baz",
     });
   });
+});
+
+Deno.test("formDataToProps rejects prototype pollution keys", () => {
+  for (
+    const key of [
+      "constructor.prototype.redirect",
+      "a.constructor.prototype.redirect",
+      "__proto__.redirect",
+      "a.__proto__.redirect",
+    ]
+  ) {
+    const formData = new FormData();
+    formData.append(key, "BAD");
+    assertThrows(() => formDataToProps(formData), UnsafeKeyError);
+    assertEquals(({} as Record<string, unknown>).redirect, undefined);
+    assertEquals(Object.keys(Object.prototype), []);
+  }
+  // inherited, non-hostile names become own properties instead of being walked
+  const formData = new FormData();
+  formData.append("toString.redirect", "BAD");
+  assertEquals(formDataToProps(formData), { toString: { redirect: "BAD" } });
+  assertEquals(Object.hasOwn(Object.prototype.toString, "redirect"), false);
 });
