@@ -5,6 +5,7 @@ import { badRequest, HttpError, notFound } from "../../engine/errors.ts";
 import { isExternallyResolvable } from "../../engine/manifest/defaults.ts";
 import { logger } from "../../observability/mod.ts";
 import { payloadForFunc } from "../../utils/invoke.server.ts";
+import { findUnsafeKeyError } from "../../utils/object.ts";
 import type {
   InvokeFunction,
   InvokePayload,
@@ -13,6 +14,11 @@ import type { State } from "../mod.ts";
 
 export const wrapInvokeErr =
   (correlationId: string, path?: string) => (err: any) => {
+    // hostile keys are a client error: let createHandler answer 400
+    const unsafeKeyErr = findUnsafeKeyError(err);
+    if (unsafeKeyErr) {
+      throw unsafeKeyErr;
+    }
     if (!(err instanceof HttpError)) {
       if (context.isDeploy) {
         logger.error(`invoke error ${path}: ${err?.stack} ${err?.message}`, {

@@ -222,3 +222,183 @@ Deno.test("prototype pollution: routes answer 400 without echoing payload", asyn
   ) as Response;
   assertEquals(ok.status, 200);
 });
+
+Deno.test("prototype pollution: invoke routes answer 400 for JSON bodies and select", async () => {
+  const { ReleaseResolver } = await import("../engine/core/mod.ts");
+  const { fromJSON } = await import("../engine/decofile/fetcher.ts");
+  const { default: defaults } = await import("../engine/manifest/fresh.ts");
+  const { batchInvoke, invoke } = await import("../runtime/features/invoke.ts");
+  const { handler: invokeRoute } = await import("../runtime/routes/invoke.ts");
+  const { handler: batchRoute } = await import(
+    "../runtime/routes/batchInvoke.ts"
+  );
+
+  const loader = Object.assign(
+    (props: unknown) => ({ pathTemplate: "/", props }),
+    { type: "loaders" },
+  );
+  const resolver = new ReleaseResolver({
+    release: fromJSON({}),
+    resolvers: { ...defaults, "site/loaders/x.ts": loader } as never,
+  });
+  const call = async (
+    route: unknown,
+    url: string,
+    body?: unknown,
+  ): Promise<Response> => {
+    const raw = new Request(url, {
+      ...body === undefined ? {} : {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    });
+    const ctx = {
+      req: { raw, routePath: "/" },
+      var: {
+        url: new URL(url),
+        resolve: resolver.resolverFor({}),
+        deco: { invoke, batchInvoke },
+      },
+    };
+    try {
+      // deno-lint-ignore no-explicit-any
+      return await (route as any)(ctx, () => {}) as Response;
+    } catch (err) {
+      // createHandler reports unexpected errors as an HTTPException
+      // deno-lint-ignore no-explicit-any
+      return (err as any).getResponse() as Response;
+    }
+  };
+  const selectKeys = {
+    __resolveType: "selectKeys",
+    obj: { constructor: { prototype: { redirect: "BAD" } } },
+    keys: ["constructor.prototype.redirect"],
+  };
+  const single = "http://x/live/invoke/site/loaders/x.ts";
+  const batch = "http://x/live/invoke";
+  const ok = { key: "site/loaders/x.ts", props: { a: 1 } };
+  const hostile: [unknown, string, unknown?][] = [
+    [invokeRoute, single, { x: selectKeys }],
+    [invokeRoute, single, {
+      x: { ...selectKeys, keys: ["a.__proto__.redirect"] },
+    }],
+    [invokeRoute, `${single}?select=constructor.prototype.redirect`],
+    [invokeRoute, `${single}?select=__proto__.redirect`],
+    [invokeRoute, `${single}?select=%5F%5Fproto%5F%5F.redirect`],
+    [invokeRoute, `${single}?select=pathTemplate&select=a.__proto__.BAD`],
+    [batchRoute, batch, {
+      k: { key: "site/loaders/x.ts", props: { x: selectKeys } },
+    }],
+    [batchRoute, batch, {
+      ok,
+      k: { key: "site/loaders/x.ts", props: { x: selectKeys } },
+    }],
+    [batchRoute, batch, {
+      ok,
+      k: { ...ok, select: ["constructor.prototype.redirect"] },
+    }],
+  ];
+  for (const [route, url, body] of hostile) {
+    const label = `${url} ${JSON.stringify(body)}`;
+    const res = await call(route, url, body);
+    const text = await res.text();
+    assertEquals(res.status, 400, label);
+    assertEquals(text, "Bad request: invalid key in request", label);
+    assertEquals(/BAD|redirect|constructor|proto/.test(text), false, label);
+    clean();
+  }
+
+  // legit requests still work
+  const plain = await call(invokeRoute, single, { a: { b: 1 } });
+  assertEquals(plain.status, 200);
+  assertEquals(await plain.json(), {
+    pathTemplate: "/",
+    props: { a: { b: 1 } },
+  });
+  const selected = await call(invokeRoute, `${single}?select=pathTemplate`);
+  assertEquals(selected.status, 200);
+  assertEquals(await selected.json(), { pathTemplate: "/" });
+  const nested = await call(invokeRoute, single, {
+    x: {
+      __resolveType: "selectKeys",
+      obj: { a: { b: 1 }, c: 2 },
+      keys: ["a.b"],
+    },
+  });
+  assertEquals(nested.status, 200);
+  assertEquals((await nested.json()).props, { x: { a: { b: 1 } } });
+  const batched = await call(batchRoute, batch, { ok });
+  assertEquals(batched.status, 200);
+  assertEquals((await batched.json()).ok.props, { a: 1 });
+
+  // unrelated failures are not turned into 400
+  const failing = new ReleaseResolver({
+    release: fromJSON({}),
+    resolvers: {
+      ...defaults,
+      "site/loaders/x.ts": Object.assign(() => {
+        throw new Error("boom");
+      }, { type: "loaders" }),
+    } as never,
+  });
+  const boom = await (async () => {
+    try {
+      // deno-lint-ignore no-explicit-any
+      return await (invokeRoute as any)({
+        req: { raw: new Request(single), routePath: "/" },
+        var: {
+          url: new URL(single),
+          resolve: failing.resolverFor({}),
+          deco: { invoke, batchInvoke },
+        },
+      }, () => {}) as Response;
+    } catch (err) {
+      // deno-lint-ignore no-explicit-any
+      return (err as any).getResponse() as Response;
+    }
+  })();
+  assertEquals(boom.status, 500);
+  await boom.body?.cancel();
+  clean();
+});
+
+Deno.test("prototype pollution: wrapped UnsafeKeyError is still a 400", async () => {
+  const { findUnsafeKeyError } = await import("./object.ts");
+  const unsafe = new UnsafeKeyError();
+  const wrapped = [
+    unsafe,
+    new Error("wrapped", { cause: unsafe }),
+    new Error("twice", { cause: new Error("wrapped", { cause: unsafe }) }),
+    new AggregateError([new Error("other"), unsafe], "many"),
+    new AggregateError([new Error("w", { cause: unsafe })], "many"),
+  ];
+  for (const err of wrapped) {
+    assertEquals(findUnsafeKeyError(err), unsafe);
+    const handler = createHandler(
+      (() => {
+        throw err;
+      }) as never,
+    );
+    // deno-lint-ignore no-explicit-any
+    const res = await (handler as any)(
+      { req: { raw: new Request("http://x/"), routePath: "/" }, var: {} },
+      () => {},
+    ) as Response;
+    assertEquals(res.status, 400);
+    assertEquals(await res.text(), "Bad request: invalid key in request");
+  }
+  const cyclic = new Error("cyclic") as Error & { cause?: unknown };
+  cyclic.cause = cyclic;
+  for (
+    const err of [
+      new Error("boom"),
+      new Error("named like it", { cause: { name: "UnsafeKeyError" } }),
+      cyclic,
+      null,
+      "UnsafeKeyError",
+    ]
+  ) {
+    assertEquals(findUnsafeKeyError(err), undefined);
+  }
+});

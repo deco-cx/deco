@@ -65,6 +65,25 @@ export class UnsafeKeyError extends Error {
   }
 }
 
+/**
+ * Finds an UnsafeKeyError in `err`, its `cause` chain or the `errors` of an
+ * aggregated error, so callers that wrap errors still answer 400.
+ */
+export const findUnsafeKeyError = (
+  err: unknown,
+  depth = 0,
+): UnsafeKeyError | undefined => {
+  if (err instanceof UnsafeKeyError) return err;
+  if (depth >= 8 || err === null || typeof err !== "object") return undefined;
+  const { cause, errors } = err as { cause?: unknown; errors?: unknown };
+  const nested = Array.isArray(errors) ? [cause, ...errors] : [cause];
+  for (const e of nested) {
+    const found = findUnsafeKeyError(e, depth + 1);
+    if (found) return found;
+  }
+  return undefined;
+};
+
 /** Throws UnsafeKeyError if any dot-separated segment of the path is unsafe. */
 export const assertSafePath = (path: string): void => {
   if (isUnsafeKey(path) || path.split(".").some((k) => isUnsafeKey(k))) {
