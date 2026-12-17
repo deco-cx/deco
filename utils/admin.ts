@@ -26,6 +26,46 @@ export const adminDomains = [
 ];
 export const landingPageDomain = ["https://deco.cx", "https://www.deco.cx"];
 
+/**
+ * Reads a comma-separated list of origins. Each entry is normalized to the form
+ * the browser reports in `event.origin` (lowercase, no path or trailing slash).
+ * Entries that are not http(s) URLs are dropped.
+ */
+export const parseOrigins = (value?: string): string[] =>
+  (value ?? "").split(",").map((entry) => entry.trim()).filter(Boolean)
+    .flatMap((entry) => {
+      try {
+        const { protocol, origin } = new URL(entry);
+        if (protocol === "http:" || protocol === "https:") {
+          return [origin];
+        }
+      } catch {
+        // not a URL
+      }
+      console.warn(
+        `[admin] Skipping invalid DECO_EDITOR_TRUSTED_ORIGINS entry: "${entry}"`,
+      );
+      return [];
+    });
+
+/**
+ * Origins whose window may run scripts on a rendered page (`editor::inject`).
+ * Kept apart from `adminDomains`, which only says who may frame a page and
+ * call it cross-origin: being allowed to frame a page must not mean being
+ * allowed to run code on it. Other editors (self-hosted, a preview build, or a
+ * local one editing a deployed site) are added per site with a comma-separated
+ * `DECO_EDITOR_TRUSTED_ORIGINS`.
+ */
+export const editorOrigins: string[] = [
+  "https://studio.decocms.com",
+  "https://studio-stg.decocms.com",
+  ...parseOrigins(
+    typeof Deno !== "undefined"
+      ? Deno.env.get("DECO_EDITOR_TRUSTED_ORIGINS")
+      : undefined,
+  ),
+];
+
 export const isAdmin = (url: string): boolean => {
   try {
     const urlObj = new URL(url.startsWith("http") ? url : `https://${url}`);

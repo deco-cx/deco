@@ -38,7 +38,15 @@ const bindings: Framework = {
   ErrorFallback: ({ isDeploy, debugEnabled, name, error }) => {
     return (
       <div style={isDeploy && !debugEnabled ? "display: none" : undefined}>
-        <p>Error happened rendering {name}: {error.message}</p>
+        {
+          /* Never in production, debug or not: `?__d` turns debug on for any
+            visitor, and an error message can carry request input or server
+            details. The logs have it. */
+        }
+        <p>
+          Error happened rendering {name}
+          {isDeploy ? null : `: ${error.message}`}
+        </p>
         <button {...usePartialSection()}>Retry</button>
       </div>
     );

@@ -1,6 +1,6 @@
 import denoJSON from "../deno.json" with { type: "json" };
 import { adminDomains, isAdmin, landingPageDomain } from "../utils/admin.ts";
-import { buildObj } from "./object.ts";
+import { buildObj, sanitizeDeep } from "./object.ts";
 
 export const DEFAULT_CACHE_CONTROL: CacheControl = {
   "s-maxage": 60, // 1minute cdn cache
@@ -189,7 +189,7 @@ export const bodyFromUrl = (param: string, url: URL): Record<string, any> => {
     return start;
   }
   // frombase64
-  return JSON.parse(decodeURIComponent(atob(props)));
+  return sanitizeDeep(JSON.parse(decodeURIComponent(atob(props))));
 };
 
 export const allowCorsFor = (req?: Request): Record<string, string> =>
