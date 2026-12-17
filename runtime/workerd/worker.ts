@@ -11,6 +11,7 @@ import {
   kvDecofileProvider,
   type KVLike,
 } from "./kvDecofile.ts";
+import type { SharedOwner } from "./sharedRead.ts";
 import { installDenoFetch, sendAsIs } from "./encoding.ts";
 import { listFromEnv, servePage } from "./pageCache.ts";
 import { createFlusher, installWorkerTelemetry } from "./telemetry.ts";
@@ -310,11 +311,13 @@ export function freshForWorkerd<
  * Fast deploy (runtime/workerd/kvDecofile.ts) is on when the Worker has
  * `DECO_FAST_DEPLOY=1` (or `true`), a `DECO_KV` binding and a deployment id
  * (`DECO_DEPLOYMENT_ID`, else the builder's `BUILD_HASH`). The explicit flag
- * means binding a namespace alone never moves a site onto KV.
+ * means binding a namespace alone never moves a site onto KV. With
+ * `DECO_SITE_NAME` and a secret of the site (`DECO_SITE_TOKEN`, else
+ * `DECO_CRYPTO_KEY`) the isolates of a data center share their KV reads.
  */
 export const fastDeployFromEnv = (
   env: Record<string, unknown>,
-): { kv: KVLike; deploymentId: string } | null => {
+): { kv: KVLike; deploymentId: string; owner?: SharedOwner } | null => {
   if (env.DECO_FAST_DEPLOY !== "1" && env.DECO_FAST_DEPLOY !== "true") {
     return null;
   }
@@ -327,7 +330,14 @@ export const fastDeployFromEnv = (
     );
     return null;
   }
-  return { kv, deploymentId };
+  const site = firstNonEmpty(env.DECO_SITE_NAME);
+  // Only ever an HMAC key, so nothing stored or sent gives it away.
+  const secret = firstNonEmpty(env.DECO_SITE_TOKEN, env.DECO_CRYPTO_KEY);
+  return {
+    kv,
+    deploymentId,
+    ...(site && secret ? { owner: { site, secret } } : {}),
+  };
 };
 
 /** Lazy files for the shim: sizes up front, content from `ASSETS`. */
