@@ -303,12 +303,12 @@ Deno.test("resolveDraftDecofile", async (t) => {
         return Promise.resolve(jsonResponse(bodies[`${u.host}${u.pathname}`]));
       }) as unknown as typeof fetch;
       const a = await resolveDraftDecofile({
-        pointer: "studio.decocms.com/api/a/decofile/vm/main@v1",
+        pointer: "studio.decocms.com/api/a/decofile/vm/main?token=t@v1",
         env: ENV_ON,
         fetchImpl,
       });
       const b = await resolveDraftDecofile({
-        pointer: "studio.decocms.com/api/b/decofile/vm/main@v1",
+        pointer: "studio.decocms.com/api/b/decofile/vm/main?token=t@v1",
         env: ENV_ON,
         fetchImpl,
       });
@@ -367,6 +367,88 @@ Deno.test("resolveDraftDecofile", async (t) => {
       }
     },
   );
+
+  await t.step("resolves only a Studio draft grant", async () => {
+    let called = false;
+    const fetchImpl = (() => {
+      called = true;
+      return Promise.resolve(jsonResponse({}));
+    }) as unknown as typeof fetch;
+    // 2xx sources that prove no grant: loopback, a non-API Studio path, a
+    // sandbox host under `.decocms.com`, a Studio path without a token
+    for (
+      const pointer of [
+        "127.0.0.1:8000/.decofile@x",
+        "localhost:8000/api/o/decofile/m/b?token=t@x",
+        "studio.decocms.com/.well-known/openid-configuration@x",
+        "h.preview.decocms.com/api/o/decofile/m/b?token=t@x",
+        "studio.decocms.com/api/o/decofile/m/b@x",
+      ]
+    ) {
+      clearDraftCache();
+      assertEquals(
+        await resolveDraftDecofile({ pointer, env: ENV_ON, fetchImpl }),
+        null,
+        pointer,
+      );
+    }
+    assertEquals(called, false);
+    // a local Studio API counts on a local dev runtime only
+    assertEquals(
+      await resolveDraftDecofile({
+        pointer: "localhost:8000/api/o/decofile/m/b?token=t@x",
+        env: ENV_ON,
+        fetchImpl,
+        allowLocalApi: true,
+      }),
+      {},
+    );
+  });
+
+  await t.step("a named site needs Studio to confirm it", async () => {
+    setDecoSiteHost("acme");
+    try {
+      const urls: string[] = [];
+      const answer = (site?: string) =>
+        ((url: string) => {
+          urls.push(String(url));
+          return Promise.resolve(
+            jsonResponse(
+              { "site/x": 1 },
+              site === undefined ? undefined : {
+                headers: { "x-deco-draft-site": site },
+              },
+            ),
+          );
+        }) as unknown as typeof fetch;
+      // a Studio that does not confirm, or names another site → published
+      for (const site of [undefined, "other", ""]) {
+        clearDraftCache();
+        assertEquals(
+          await resolveDraftDecofile({
+            pointer: `${P}@v1`,
+            env: ENV_ON,
+            fetchImpl: answer(site),
+          }),
+          null,
+          String(site),
+        );
+      }
+      clearDraftCache();
+      assertEquals(
+        await resolveDraftDecofile({
+          pointer: `${P}@v1`,
+          env: ENV_ON,
+          fetchImpl: answer("acme"),
+        }),
+        { "site/x": 1 },
+      );
+      assert(urls.every((u) => new URL(u).searchParams.get("site") === "acme"));
+    } finally {
+      setDecoSiteHost(null);
+      clearDraftCache();
+    }
+  });
 });
 
 Deno.test("DEFAULT_PREVIEW_API_DOMAINS is pinned", () => {
