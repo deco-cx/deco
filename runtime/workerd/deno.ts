@@ -14,8 +14,11 @@
  *   decofile blocks and the Fresh snapshot manifest); writes go to an
  *   ephemeral in-memory overlay that lives as long as the isolate;
  * - implements `upgradeWebSocket` on top of `WebSocketPair`;
+ * - records the handler given to `Deno.serve` (a site whose entry is
+ *   `Deno.serve(...)`, without Fresh) instead of listening: the Worker's
+ *   `fetch` calls it ({@link servedHandler});
  * - throws `Deno.errors.NotSupported` for everything that cannot exist on
- *   workerd (subprocesses, `Deno.serve`, KV, signals).
+ *   workerd (subprocesses, sockets, KV, signals).
  *
  * Install it BEFORE the site modules are evaluated: bundle the site
  * separately and `import()` it after calling {@link installDenoShim}.
@@ -266,6 +269,64 @@ class MemoryFs {
 /** A no-op `Deno.test` / `Deno.bench`, with its `.ignore` / `.only` forms. */
 const noRun = () =>
   Object.assign(() => {}, { ignore: () => {}, only: () => {} });
+
+/** A `Deno.serve` handler. */
+export type ServeHandler = (
+  req: Request,
+  info: unknown,
+) => Response | Promise<Response>;
+
+/** Global, not module state: the Worker entry (which installs the shim) and
+ *  the site bundle (which reads the handler) each carry a copy of this
+ *  module. */
+const SERVED = Symbol.for("deco.workerd.servedHandler");
+
+/** The handler the site last gave `Deno.serve`, if any. */
+export function servedHandler(): ServeHandler | undefined {
+  return (globalThis as any)[SERVED]?.handler;
+}
+
+/**
+ * `Deno.serve` on workerd: there is no socket to listen on, so it records the
+ * handler (`Deno.serve(handler)`, `Deno.serve({ handler })` or
+ * `Deno.serve(options, handler)`). The returned server finishes on `shutdown()`
+ * or when `options.signal` aborts, which also drops the handler; a Worker that
+ * already booted keeps answering with it.
+ */
+const serve = (...args: unknown[]) => {
+  const [first, second] = args as [any, any];
+  const handler = typeof first === "function"
+    ? first
+    : typeof second === "function"
+    ? second
+    : first?.handler;
+  if (typeof handler !== "function") {
+    throw new TypeError("Deno.serve: no handler");
+  }
+  // An object per call: two servers may share one handler.
+  const served = { handler };
+  (globalThis as any)[SERVED] = served;
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => finish = resolve);
+  const shutdown = () => {
+    if ((globalThis as any)[SERVED] === served) {
+      (globalThis as any)[SERVED] = undefined;
+    }
+    finish();
+    return finished;
+  };
+  const signal: AbortSignal | undefined = first?.signal;
+  if (signal?.aborted) shutdown();
+  else signal?.addEventListener("abort", shutdown, { once: true });
+  return {
+    finished,
+    addr: { transport: "tcp", hostname: "0.0.0.0", port: 0 },
+    ref() {},
+    unref() {},
+    shutdown,
+    [Symbol.asyncDispose]: shutdown,
+  };
+};
 
 const notSupported = (errors: ReturnType<typeof makeErrors>, what: string) => {
   return (..._args: unknown[]): never => {
@@ -671,7 +732,7 @@ export function installDenoShim(opts: DenoShimOptions = {}): void {
     // processes, servers and storage that do not exist on workerd
     Command,
     run: notSupported(errors, "run"),
-    serve: notSupported(errors, "serve"),
+    serve,
     listen: notSupported(errors, "listen"),
     connect: notSupported(errors, "connect"),
     openKv: notSupported(errors, "openKv"),
