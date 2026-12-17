@@ -82,7 +82,9 @@ const djb2 = (text: string): number => {
 const parseRedirectIndex = (raw: string | null): Set<number> | null => {
   try {
     const hashes = raw === null ? null : JSON.parse(raw);
-    return Array.isArray(hashes) ? new Set<number>(hashes) : null;
+    return Array.isArray(hashes) && hashes.every(Number.isInteger)
+      ? new Set<number>(hashes)
+      : null;
   } catch {
     return null;
   }
@@ -263,13 +265,18 @@ export function kvDecofileProvider(
         return kv.get(`index:redirects:${id}`, { cacheTtl: POLL_CACHE_TTL_S });
       },
     }).catch((err) => {
-      // Look paths up by key for a moment, not a failed read per request.
+      // Keep what there is for a moment (paths are looked up by key when there
+      // is no index), not a failed read per request.
       redirectIndex ??= {
         hashes: null,
         readAt: -Infinity,
-        expiresAt: t + REDIRECT_INDEX_CLAIM_MS,
+        expiresAt: 0,
         claimedUntil: 0,
       };
+      redirectIndex.expiresAt = Math.max(
+        redirectIndex.expiresAt,
+        t + REDIRECT_INDEX_CLAIM_MS,
+      );
       throw err;
     });
     // No copy, and this isolate read KV less than a TTL ago: keep what it has.

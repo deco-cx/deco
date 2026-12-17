@@ -336,6 +336,54 @@ Deno.test("exact redirects: one request reads an expired index, whatever it hold
   ]);
 });
 
+Deno.test("exact redirects: an outage doesn't cost an index read per request once one is known", async () => {
+  const INDEX = `index:redirects:${ID}`;
+  const kv = memoryKV({ [INDEX]: JSON.stringify([hashOf("/old")]) });
+  let down = false;
+  let asked = 0;
+  let t = 0;
+  const provider = kvDecofileProvider({
+    kv: {
+      get: (key) => {
+        if (key === INDEX) asked++;
+        return down ? Promise.reject(new Error("KV down")) : kv.get(key);
+      },
+    },
+    deploymentId: ID,
+    fallback: embedded,
+    now: () => t,
+  });
+  await provider.exactRedirect!("/a");
+  assertEquals(asked, 1);
+
+  // Long idle, so nobody's claim covers the others.
+  down = true;
+  t = REDIRECT_TTL_MS * 10;
+  for (const path of ["/b", "/c", "/d"]) await provider.exactRedirect!(path);
+  assertEquals(asked, 2);
+
+  // Back up: read again once the pause is over.
+  down = false;
+  kv.data.set(INDEX, JSON.stringify([hashOf("/new")]));
+  kv.data.set(`redirect:${ID}:/new`, JSON.stringify({ to: "/x", status: 301 }));
+  t += 5_000;
+  assertEquals((await provider.exactRedirect!("/new"))?.to, "/x");
+  assertEquals(asked, 3);
+});
+
+Deno.test("exact redirects: an index holding anything but hashes is no index", async () => {
+  const provider = kvDecofileProvider({
+    kv: memoryKV({
+      [`index:redirects:${ID}`]: JSON.stringify(["/old"]),
+      [`redirect:${ID}:/old`]: JSON.stringify({ to: "/x", status: 301 }),
+    }),
+    deploymentId: ID,
+    fallback: embedded,
+    now: () => 0,
+  });
+  assertEquals((await provider.exactRedirect!("/old"))?.to, "/x");
+});
+
 // --- The isolates of a data center share their KV reads ---
 
 const OWNER = { site: "store", secret: "s" };
