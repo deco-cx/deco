@@ -4,6 +4,7 @@ import {
   clearDraftCache,
   DEFAULT_PREVIEW_API_DOMAINS,
   draftPointerFromRequest,
+  inlineDecofileFromProps,
   isDraftHostAllowed,
   isDraftPreviewEnabled,
   parseDraftPointer,
@@ -78,6 +79,27 @@ Deno.test("parseDraftPointer", async (t) => {
     assertEquals(parseDraftPointer(".leading.dot/x@v1"), null);
     assertEquals(parseDraftPointer("a.example/x#frag@v1"), null);
     assertEquals(parseDraftPointer("a.example/x y@v1"), null);
+  });
+
+  await t.step("rejects paths the URL parser would rewrite", () => {
+    for (
+      const p of [
+        "/api/o/decofile/../ok?token=x",
+        "/api/o/decofile/./v/main?token=x",
+        "/api/o/decofile/%2e%2e/ok?token=x",
+        "/api/o/decofile/%2E%2E/ok?token=x",
+        "/api/o/decofile/.%2e/ok?token=x",
+      ]
+    ) {
+      assertEquals(parseDraftPointer(`studio.decocms.com${p}@v1`), null, p);
+    }
+    // Encoded slashes in branch names are not rewritten, so they still parse.
+    assertEquals(
+      parseDraftPointer(
+        "studio.decocms.com/api/o/decofile/v/feature%2Fx?token=t@v1",
+      )?.path,
+      "/api/o/decofile/v/feature%2Fx?token=t",
+    );
   });
 
   await t.step("validates the version charset — it becomes a cache key", () => {
@@ -737,6 +759,56 @@ Deno.test("resolveDraftForRequest", async (t) => {
     );
     assertEquals(called, false);
   });
+});
+
+Deno.test("inline __decofile is honoured only with a Studio draft grant", async () => {
+  clearDraftCache();
+  const decofile = { site: { __resolveType: "site/apps/site.ts" } };
+  const body = { __props: { path: "/" }, __decofile: decofile };
+  const preview =
+    "https://preview.example/live/previews/website/pages/Page.tsx";
+  const headers = { host: "preview.example" };
+  // every fetch "succeeds": only the pointer decides
+  const opts = {
+    env: ENV_ON,
+    fetchImpl: (() => Promise.resolve(jsonResponse({}))) as typeof fetch,
+  };
+  const withPointer = (pointer: string) =>
+    new Request(`${preview}?__draft=${encodeURIComponent(pointer)}`, {
+      headers,
+    });
+  const dropped = { props: { path: "/" }, decofile: null };
+
+  // anonymous: the decofile is dropped, __props still render
+  assertEquals(
+    await inlineDecofileFromProps(
+      body,
+      new Request(preview, { headers }),
+      opts,
+    ),
+    dropped,
+  );
+  // 2xx sources that prove no grant: the site's own loopback `/.decofile`,
+  // a non-API Studio path, a sandbox host under `.decocms.com`
+  for (
+    const pointer of [
+      "127.0.0.1:8000/.decofile@x",
+      "localhost:8000/api/o/decofile/m/b?token=t@x",
+      "studio.decocms.com/.well-known/openid-configuration@x",
+      "h.preview.decocms.com/api/o/decofile/m/b?token=t@x",
+    ]
+  ) {
+    assertEquals(
+      await inlineDecofileFromProps(body, withPointer(pointer), opts),
+      dropped,
+      pointer,
+    );
+  }
+  // the Studio grant the editor appends to the render URL
+  assertEquals(
+    await inlineDecofileFromProps(body, withPointer(`${P}@v1`), opts),
+    { props: { path: "/" }, decofile },
+  );
 });
 
 Deno.test("applyDraftCookie", async (t) => {

@@ -4,9 +4,17 @@ import {
   keepCacheWritesAlive,
   runWithExecutionContext,
 } from "./context.ts";
+import type { DecofileProvider } from "../../engine/decofile/provider.ts";
 import { installDenoShim } from "./deno.ts";
+import {
+  type KVDecofileProvider,
+  kvDecofileProvider,
+  type KVLike,
+} from "./kvDecofile.ts";
+import type { SharedOwner } from "./sharedRead.ts";
 import { installDenoFetch, sendAsIs } from "./encoding.ts";
 import { listFromEnv, servePage } from "./pageCache.ts";
+import { createFlusher, installWorkerTelemetry } from "./telemetry.ts";
 
 /** Fresh's request handler, as returned by `createHandler`. */
 export type FreshHandler = (
@@ -83,10 +91,13 @@ export function snapshotBuildId(
 export function pageCacheVersion(
   env: Record<string, unknown>,
   buildId?: string,
+  /** With fast deploy, the KV decofile's revision: content changes without a
+   *  build, so a publish must not serve the previous content's pages. */
+  contentRevision?: string,
 ): string {
   const deployId = firstNonEmpty(env.BUILD_HASH, env.DENO_DEPLOYMENT_ID);
   if (!deployId) return "";
-  return buildId ? `${deployId}:${buildId}` : deployId;
+  return [deployId, buildId, contentRevision].filter(Boolean).join(":");
 }
 
 /** The Deco Analytics tag's first-party path: `/_dq/a.js` and its events. */
@@ -114,6 +125,10 @@ export function analyticsBinding(
   return typeof binding?.fetch === "function" ? binding : undefined;
 }
 
+/** `WRAP_PROVIDER` in engine/decofile/provider.ts. Copied, not imported: that
+ *  module does I/O when evaluated, and this one runs before the Deno shim. */
+const WRAP_PROVIDER = Symbol.for("deco.wrapDecofileProvider");
+
 /** Where `scripts/workerd.ts` embeds the precomputed editor schemas. */
 export const SCHEMAS_FILE = "/app/.deco/schemas.gen.json";
 
@@ -129,7 +144,8 @@ export const SCHEMAS_FILE = "/app/.deco/schemas.gen.json";
  * - caches the pages deco marks public (`pageCache.ts`), as the CDN does on
  *   Deno: a Worker route runs before Cloudflare's own cache;
  * - forwards the Deco Analytics tag (`/_dq/*`) to the `deco-analytics` Worker
- *   when the `DECO_ANALYTICS` service binding is set.
+ *   when the `DECO_ANALYTICS` service binding is set;
+ * - sends telemetry after the response (`telemetry.ts`).
  */
 interface AssetsBinding {
   fetch(req: Request): Promise<Response>;
@@ -175,7 +191,10 @@ export function createWorker(
 ): Worker {
   const app = sharedBoot<FreshHandler>();
   const buildId = snapshotBuildId(files);
-  return {
+  let kvDecofile: KVDecofileProvider | undefined;
+  // Before the boot: the site bundle looks for it while it is evaluated.
+  const flushTelemetry = createFlusher(installWorkerTelemetry());
+  const worker: Worker = {
     async fetch(
       req: Request,
       env: Record<string, unknown>,
@@ -188,6 +207,22 @@ export function createWorker(
       }
       const start = () =>
         runWithExecutionContext(ctx, () => {
+          const fastDeploy = fastDeployFromEnv(env);
+          if (fastDeploy) {
+            // deco reads it through getProvider (engine/decofile/provider.ts),
+            // with the embedded decofile as the fallback. One per BOOT ATTEMPT
+            // (even if deco asks more than once): a boot retried in another
+            // request (`sharedBoot`) must not wait on a KV load the cancelled
+            // request started, which could never settle.
+            let attempt: KVDecofileProvider | undefined;
+            (globalThis as Record<symbol, unknown>)[WRAP_PROVIDER] = (
+              fallback: DecofileProvider,
+            ) =>
+              attempt ??= kvDecofile = kvDecofileProvider({
+                ...fastDeploy,
+                fallback,
+              });
+          }
           installDenoShim({
             env: {
               ...env,
@@ -227,13 +262,28 @@ export function createWorker(
       }
       return sendAsIs(
         await servePage(req, ctx, render, {
-          version: pageCacheVersion(env, buildId),
+          version: pageCacheVersion(env, buildId, kvDecofile?.kvRevision()),
           keyCookies: pageCache?.keyCookies ??
             listFromEnv(env.DECO_PAGE_CACHE_KEY_COOKIES),
           bypassCookies: pageCache?.bypassCookies ??
             listFromEnv(env.DECO_PAGE_CACHE_BYPASS_COOKIES),
         }),
       );
+    },
+  };
+  return {
+    async fetch(req, env, ctx) {
+      const flush = () => flushTelemetry(ctx);
+      // Work left for after the response (a stale page rendered again) logs when
+      // the flush below has already run: flush again when it settles.
+      const flushing: ExecutionContextLike = {
+        waitUntil: (promise) => ctx.waitUntil(promise.finally(flush)),
+      };
+      try {
+        return await worker.fetch(req, env, flushing);
+      } finally {
+        flush();
+      }
     },
   };
 }
@@ -288,6 +338,39 @@ export function freshForWorkerd<
     } as any,
   };
 }
+
+/**
+ * Fast deploy (runtime/workerd/kvDecofile.ts) is on when the Worker has
+ * `DECO_FAST_DEPLOY=1` (or `true`), a `DECO_KV` binding and a deployment id
+ * (`DECO_DEPLOYMENT_ID`, else the builder's `BUILD_HASH`). The explicit flag
+ * means binding a namespace alone never moves a site onto KV. With
+ * `DECO_SITE_NAME` and a secret of the site (`DECO_SITE_TOKEN`, else
+ * `DECO_CRYPTO_KEY`) the isolates of a data center share their KV reads.
+ */
+export const fastDeployFromEnv = (
+  env: Record<string, unknown>,
+): { kv: KVLike; deploymentId: string; owner?: SharedOwner } | null => {
+  if (env.DECO_FAST_DEPLOY !== "1" && env.DECO_FAST_DEPLOY !== "true") {
+    return null;
+  }
+  const kv = env.DECO_KV as KVLike | undefined;
+  const deploymentId = firstNonEmpty(env.DECO_DEPLOYMENT_ID, env.BUILD_HASH);
+  if (typeof kv?.get !== "function" || !deploymentId) {
+    console.warn(
+      "[deco/kv] DECO_FAST_DEPLOY is set without a DECO_KV binding or a " +
+        "deployment id (BUILD_HASH): serving the embedded decofile",
+    );
+    return null;
+  }
+  const site = firstNonEmpty(env.DECO_SITE_NAME);
+  // Only ever an HMAC key, so nothing stored or sent gives it away.
+  const secret = firstNonEmpty(env.DECO_SITE_TOKEN, env.DECO_CRYPTO_KEY);
+  return {
+    kv,
+    deploymentId,
+    ...(site && secret ? { owner: { site, secret } } : {}),
+  };
+};
 
 /** Lazy files for the shim: sizes up front, content from `ASSETS`. */
 const fromAssets = (

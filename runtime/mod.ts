@@ -47,6 +47,10 @@ import {
   render,
   type RenderResponse,
 } from "./features/render.tsx";
+import {
+  type RenderSignatureInput,
+  renderSigner,
+} from "./features/renderSignature.ts";
 import { styles } from "./features/styles.css.ts";
 import { type Bindings, handlerFor } from "./handler.tsx";
 export { buildImportMap };
@@ -76,6 +80,20 @@ export interface DecoOptions<TAppManifest extends AppManifest = AppManifest> {
 
 const NOOP_CALL = () => {};
 
+/** `SITE_MODULES_KEY` in scripts/workerd_rewrite.ts: the site modules a Worker
+ *  bundle carries, by path from the site root. Copied, not imported: that module
+ *  is build tooling. */
+const SITE_MODULES = Symbol.for("deco.workerd.siteModules");
+
+/** The site's manifest.gen.ts: from the bundle on a Cloudflare Worker, which has
+ *  no file to import, else from the working directory. */
+const siteManifest = () =>
+  (globalThis as unknown as Record<
+    symbol,
+    Record<string, { default: any }> | undefined
+  >)[SITE_MODULES]?.["/manifest.gen.ts"] ??
+    import(toFileUrl(join(Deno.cwd(), "manifest.gen.ts")).href);
+
 export class Deco<TAppManifest extends AppManifest = AppManifest> {
   private _handler: ReturnType<typeof handlerFor> | null = null;
   private constructor(
@@ -94,10 +112,7 @@ export class Deco<TAppManifest extends AppManifest = AppManifest> {
     // preview host); a custom production domain is never inferred.
     setDecoSiteHost(resolvedSite);
     const decofile = opts?.decofile ?? (await getProvider());
-    const manifest = opts?.manifest ??
-      (await import(toFileUrl(join(Deno.cwd(), "manifest.gen.ts")).href).then(
-        (mod) => mod.default,
-      ));
+    const manifest = opts?.manifest ?? (await siteManifest()).default;
     const decoContext = await Promise.resolve(manifest).then((m) =>
       newContext(
         m,
@@ -167,6 +182,14 @@ export class Deco<TAppManifest extends AppManifest = AppManifest> {
       state ??
         (await this.prepareState({ req: { raw: req, param: () => ({}) } })),
     );
+  }
+
+  /**
+   * Signs a `/deco/render` URL built by `useSection` (see renderSignature.ts).
+   * `undefined` when signatures are off: the URL then carries none.
+   */
+  signRender(input: RenderSignatureInput): string | undefined {
+    return renderSigner().sign(input);
   }
 
   invoke(...args: Parameters<typeof invoke>): Promise<unknown> {

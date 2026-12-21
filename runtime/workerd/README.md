@@ -4,6 +4,12 @@ Experimental. These helpers let an existing Fresh + deco site run inside a
 Cloudflare Worker without rewriting it. The site is bundled with `deno bundle`
 and runs on workerd with `nodejs_compat`.
 
+A site without Fresh (no `fresh.gen.ts`) whose `main.ts` serves deco with
+`Deno.serve` (the HTMX template: `Deco.init` with the HTMX bindings) builds the
+same way, minus the Fresh snapshot: the Worker app imports `main.ts`, and the
+handler it gives `Deno.serve` answers the Worker's requests. `Deco.init` without
+a `manifest` finds the site's `manifest.gen.ts` in the bundle.
+
 ## Opt in from a site
 
 A site opts in with a `wrangler.jsonc` and two tasks. Nothing changes for the
@@ -19,7 +25,8 @@ Deno deploy.
 
 ```sh
 deno eval 'import "@deco/deco/scripts/workerd"' -- init  # writes wrangler.jsonc
-deno task build          # Fresh snapshot in _fresh/
+deno task build          # Fresh: the snapshot in _fresh/. Without Fresh: only
+                         # when it generates static/ files (tailwind)
 deno task worker:build   # dist/worker (needs Deno >= 2.4 for `deno bundle`)
 deno task worker:dev     # wrangler dev
 npx wrangler deploy
@@ -67,7 +74,8 @@ request runs the Worker.
   (`files`). Writes go to an ephemeral overlay, but `Deno.permissions` reports
   `write` as denied, so a disk cache (`WEB_CACHE_ENGINE=FILE_SYSTEM`) falls back
   to the Cache API instead of filling the isolate's memory. Subprocesses,
-  `Deno.serve`, KV and cron throw `Deno.errors.NotSupported`.
+  sockets, KV and cron throw `Deno.errors.NotSupported`. `Deno.serve` records
+  its handler instead of listening (`servedHandler()`).
   `Deno.upgradeWebSocket` uses `WebSocketPair`. `Deno.test` and `Deno.bench`
   (and their `.ignore` / `.only` forms) are no-ops, as outside `deno test`, so a
   test file that ends up in the manifest loads cleanly.
@@ -90,6 +98,54 @@ request runs the Worker.
   `workerd`), so deco runs in deploy mode (`isDeploy`, platform `cloudflare`).
   `freshForWorkerd(manifest, config)` points Fresh at the shim's file system and
   registers plugin islands statically.
+
+## Fast deploy (content from KV)
+
+The build embeds `.deco/blocks`, so by default a publish needs a new build. With
+fast deploy the Worker reads its decofile from Cloudflare KV and a content-only
+push needs no build (`kvDecofile.ts`). The keys are the ones the TanStack sites
+use, written by `deco-sync-blocks-to-kv` (@decocms/blocks-cli, which detects a
+Fresh repo and keeps its block keys and redirect blocks the way Fresh reads
+them):
+
+| Key                    | What                                                         |
+| ---------------------- | ------------------------------------------------------------ |
+| `decofile:<id>`        | the decofile; `<id>` is the commit the Worker was built from |
+| `index:revision:<id>`  | its revision                                                 |
+| `redirect:<id>:<path>` | one exact redirect each, kept out of the decofile            |
+| `index:redirects:<id>` | hashes of the paths that have one                            |
+| `index:live`           | the live `<id>`, which a content-only push rewrites          |
+
+- **Opt in**: a `DECO_KV` binding and `"DECO_FAST_DEPLOY": "1"` in
+  `wrangler.jsonc` (`workerd init` writes both). The id comes from
+  `DECO_DEPLOYMENT_ID`, else `BUILD_HASH`. The control-plane builder replaces
+  the namespace id with the site's own, seeds `decofile:<sha>` before deploying
+  and sets `index:live` after.
+- **Reads**: the first request loads `decofile:<id>`; afterwards each isolate
+  looks for a new `index:revision:<id>` every 10 s, in `waitUntil`, and swaps
+  the new decofile in (deco reinstalls its apps, as on a Knative publish),
+  within about 60 s of a publish (90 s when KV shows the revision before the
+  decofile). When KV has no decofile for this id, or can't be read, the embedded
+  one is served.
+- **Shared by data center** (`sharedRead.ts`): KV bills every read, so the
+  isolate that finds no fresh copy in `caches.default` reads KV and the others
+  take its answer. The revision is used for 20 s, the redirect index for 60 s,
+  and the decofile for as long as its revision is current (its address has the
+  revision, and its hash is checked). An isolate reads the revision from KV at
+  most every 30 s. Workers on one zone share that cache, so a copy's address is
+  an HMAC under a secret of the site: it needs `DECO_SITE_NAME` and
+  `DECO_SITE_TOKEN` (else `DECO_CRYPTO_KEY`), and without them each isolate
+  reads KV by itself.
+- **Exact redirects**: the website app's router asks
+  `DecofileProvider.exactRedirect(path)` where it checks the decofile's exact
+  redirects. The KV key is the folded path (`normalizePath`, shared with
+  @decocms/blocks); the match is the source as written against the request path,
+  byte for byte, as Fresh matched it. A lookup is cached per isolate for 60 s
+  (hit or miss). A path that isn't in `index:redirects:<id>` is not looked up at
+  all; without that key every path is. A redirect edit shows within 2 minutes
+  (that memo, or the index's, on top of KV's own cache). A KV error is no
+  redirect, never a 5xx. Glob, `/:param` and query-scoped rules stay in the
+  decofile.
 
 ## Page cache
 
@@ -114,11 +170,12 @@ before Cloudflare's cache, so without help every visit would render the page.
   `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`,
   `utmi_campaign`, `utmi_page`, `utmi_part`, `fbclid`, `gclid`, `gclsrc`,
   `dclid`, `msclkid`, `twclid`, `li_fat_id`, `mc_cid`, `mc_eid`, `ttclid`,
-  `srsltid`; the build (`BUILD_HASH`, else `DENO_DEPLOYMENT_ID`: the decofile is
-  in the bundle, so a publish is a new build; **without either, nothing is
-  cached**, so a deploy never serves the previous one's pages), the device class
-  (`cf-device-type`, else the user agent), and the variant cookies: deco's
-  matcher and segment cookies plus `DECO_PAGE_CACHE_KEY_COOKIES`.
+  `srsltid`; the build (`BUILD_HASH`, else `DENO_DEPLOYMENT_ID`; **without
+  either, nothing is cached**, so a deploy never serves the previous one's
+  pages) plus, with fast deploy, the KV decofile's revision (a publish changes
+  it without a build), the device class (`cf-device-type`, else the user agent),
+  and the variant cookies: deco's matcher and segment cookies plus
+  `DECO_PAGE_CACHE_KEY_COOKIES`.
 - **Never cached**: drafts (`?__draft=`, `__deco_draft`), debug (`?__d`,
   `deco_debug`), `Authorization`, deco's own endpoints under `/live/` and
   `/deco/` (except `/deco/render`, lazy sections), `/.decofile`, and requests
@@ -156,6 +213,33 @@ collector still reads the store from its Host:
 ```
 
 Without the binding, `/_dq/*` goes to the site as before; `build` warns.
+
+## Telemetry
+
+deco's logs (`logger`), spans and metrics are sent over OTLP/HTTP (JSON) with
+the env vars the control plane sets on a Worker, the same `@decocms/blocks`
+reads:
+
+| Env var                                                                              | What                                                     |
+| ------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| `DECO_OTEL_LOGS_ENDPOINT`, `DECO_OTEL_TRACES_ENDPOINT`, `DECO_OTEL_METRICS_ENDPOINT` | the full URL of each signal; a signal without one is off |
+| `DECO_OTEL_AUTH_TOKEN` (secret)                                                      | the `authorization` header, as is (`Bearer ...`)         |
+
+The SDK's batch exporters, which `OTEL_EXPORTER_OTLP_ENDPOINT` turns on
+elsewhere, export on a timer, and on workerd a timer dies with the request that
+set it: nothing was ever sent. So that variable is ignored on a Worker. The site
+bundle only buffers (`observability/otel/worker.ts`) and `createWorker` sends
+after the response, in `waitUntil` (`telemetry.ts`): logs and spans at most
+every 5 s per isolate, metrics at most every 60 s. Metrics are delta, except
+up-down counters, which are cumulative. Exports only happen around requests:
+logs and spans still buffered wait for the interval in the last request's
+`waitUntil`, but 60 s is longer than `waitUntil` allows, so the metrics of an
+isolate's last minute are lost when no later request reaches it. Between two
+exports at most 1000 logs and 1000 spans are kept, and a failed export is
+dropped, with one console warning per signal and isolate. Logs still go to the
+console as well, where Cloudflare's Workers Logs picks them up.
+`OTEL_SAMPLING_CONFIG` samples spans as on Deno. `console.*` calls in site code
+are not exported, as on Deno.
 
 ## Constraints a site bundle has to respect
 
@@ -195,6 +279,7 @@ Without the binding, `/_dq/*` goes to the site as before; `build` warns.
 - Background revalidation (`stale-while-revalidate`) of loaders runs outside the
   request that triggered it and may be cut short. The page cache revalidates in
   `waitUntil`, within Cloudflare's limit for it.
-- Purging a page before it expires (the page cache keys on the build id, so a
-  new deploy starts clean).
+- Purging a page before it expires (the page cache keys on the build id and,
+  with fast deploy, the decofile revision, so a new deploy or publish starts
+  clean).
 - Redis loader cache (`ioredis` needs TCP sockets).

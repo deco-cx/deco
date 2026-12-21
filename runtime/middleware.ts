@@ -15,6 +15,7 @@ import {
 import { startObserve } from "../observability/http.ts";
 import { logger } from "../observability/mod.ts";
 import { HttpError } from "../runtime/errors.ts";
+import { findUnsafeKeyError } from "../utils/object.ts";
 import type { AppManifest } from "../types.ts";
 import { isAdminOrLocalhost } from "../utils/admin.ts";
 import { decodeCookie, setCookie } from "../utils/cookies.ts";
@@ -98,6 +99,10 @@ async (ctx, next) => {
     const err = _err as { stack?: string; message?: string };
     if (err instanceof HttpError) {
       return err.resp;
+    }
+    const unsafeKeyErr = findUnsafeKeyError(_err);
+    if (unsafeKeyErr) {
+      return new Response(unsafeKeyErr.message, { status: 400 });
     }
     const correlationId = ctx.var.correlationId ?? crypto.randomUUID();
     console.error(`route error ${ctx.req.routePath}: ${err}`, {
